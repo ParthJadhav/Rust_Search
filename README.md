@@ -17,11 +17,24 @@ Blazingly fast file search crate built in Rust 🔥
 
 Please report any problems you encounter when using rust search here: [Issues](https://github.com/ParthJadhav/rust_search/issues)
 
-Add `rust_search = "2.2.0"` in Cargo.toml.
+The latest release published on crates.io is `2.1.0`. Add it with:
+
+```sh
+cargo add rust_search
+```
+
+or add it to Cargo.toml:
 
 ```toml
 [dependencies]
-rust_search = "2.2.0"
+rust_search = "2.1.0"
+```
+
+The `git_ignore`, `exclude_dirs` and capturing `custom_filter` examples below use APIs that are on `master` but not yet published. To try them before the next release, depend on the repository instead:
+
+```toml
+[dependencies]
+rust_search = { git = "https://github.com/ParthJadhav/Rust_Search" }
 ```
 
 ## Examples
