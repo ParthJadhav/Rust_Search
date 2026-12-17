@@ -14,8 +14,53 @@ struct Candidate {
     text: String,
 }
 
+// Use the walker's lexical definition of identity. Canonicalization would
+// also collapse symlink aliases and would fail for paths removed mid-scan.
+fn absolute(path: &Path) -> Result<PathBuf, SearchError> {
+    std::path::absolute(path).map_err(|source| SearchError::Resolve {
+        path: path.to_owned(),
+        source,
+    })
+}
+
+impl Candidate {
+    fn new(mut path: PathBuf, roots: &[(&Path, PathBuf)]) -> Result<Self, SearchError> {
+        // For a single root, entries already have the configured spelling.
+        let normalized = (roots.len() > 1).then(|| absolute(&path)).transpose()?;
+        let key = normalized.as_deref().unwrap_or(&path);
+        let mut text = None;
+        for (root, prefix) in roots {
+            let Ok(suffix) = key.strip_prefix(prefix) else {
+                continue;
+            };
+            if suffix.as_os_str().is_empty() {
+                // Explicit file root, possibly also found under a parent.
+                path = root.to_path_buf();
+            } else {
+                text = Some(suffix.to_string_lossy().into_owned());
+                if normalized.is_some() {
+                    path = root.join(suffix);
+                }
+            }
+            break;
+        }
+        let text = text.unwrap_or_else(|| {
+            path.file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy()
+                .into_owned()
+        });
+        #[cfg(windows)]
+        let text = text.replace('\\', "/");
+        Ok(Self { path, text })
+    }
+}
+
 /// An in-memory set of paths for repeated fuzzy queries. Requires the `fuzzy`
 /// feature. Filesystem changes become visible only after [`Self::refresh`].
+///
+/// For overlapping roots, the first containing root determines both the
+/// searchable relative text and the spelling of the returned path.
 pub struct Snapshot {
     query: SearchBuilder,
     rows: Vec<Candidate>,
@@ -43,26 +88,23 @@ impl SearchBuilder {
             ));
         }
         let walk = crate::Walk::with_token(self, self.threads.unwrap_or(1), false, token.clone())?;
-        let mut paths = walk
-            .map(|entry| entry.map(crate::DirEntry::into_path))
-            .collect::<Result<Vec<_>, _>>()?;
-        paths.sort_unstable();
-        let rows = paths
-            .into_iter()
-            .map(|path| {
-                // Root order, rather than parallel arrival order, determines the
-                // display text for a path covered by more than one root.
-                let relative = std::iter::once(&self.root)
-                    .chain(&self.extra)
-                    .filter_map(|root| path.strip_prefix(root).ok())
-                    .find(|p| !p.as_os_str().is_empty())
-                    .unwrap_or_else(|| path.file_name().map_or(&path, Path::new));
-                let text = relative.to_string_lossy().into_owned();
-                #[cfg(windows)]
-                let text = text.replace('\\', "/");
-                Candidate { path, text }
+        let roots = std::iter::once(&self.root)
+            .chain(&self.extra)
+            .map(|root| {
+                let normalized = if self.extra.is_empty() {
+                    root.clone()
+                } else {
+                    absolute(root)?
+                };
+                Ok((root.as_path(), normalized))
             })
-            .collect();
+            .collect::<Result<Vec<_>, SearchError>>()?;
+        let mut rows = walk
+            .map(|entry| Candidate::new(entry?.into_path(), &roots))
+            .collect::<Result<Vec<_>, _>>()?;
+        // Resolve the result spelling before sorting, since the row index
+        // breaks score ties and also determines empty-query order.
+        rows.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         if token.is_cancelled() {
             return Err(SearchError::Cancelled);
         }

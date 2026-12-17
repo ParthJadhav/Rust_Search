@@ -17,6 +17,14 @@ pub enum SearchError {
     /// Invalid combination of options.
     #[error("{0}")]
     InvalidOptions(&'static str),
+    /// A snapshot root or result could not be made absolute.
+    #[error("cannot resolve {path}: {source}")]
+    Resolve {
+        /// Path being resolved.
+        path: PathBuf,
+        /// Underlying system error.
+        source: io::Error,
+    },
     /// Filesystem timestamp unavailable.
     #[error("cannot read metadata for {path}: {source}")]
     Metadata {

@@ -68,7 +68,7 @@ files.refresh()?; // explicit rescan after filesystem changes
 # Ok::<(), rust_search::SearchError>(())
 ```
 
-Use `limit(5)` for **any five** paths. Use `top_k(query, 5)` for the **best five**. Snapshots reject a traversal limit. Ranking uses [Nucleo](https://docs.rs/nucleo-matcher/) on relative paths with a preference for exact filenames and stems. A failed refresh leaves the previous snapshot intact. There is no file watcher or persistent cache. For background work, pass a fresh `CancellationToken` to `snapshot_cancellable`, `refresh_cancellable` or `top_k_cancellable` and cancel it from the UI.
+Use `limit(5)` for **any five** paths. Use `top_k(query, 5)` for the **best five**. Snapshots reject a traversal limit. Ranking uses [Nucleo](https://docs.rs/nucleo-matcher/) on relative paths with a preference for exact filenames and stems. When roots overlap, the first containing root sets the searchable text and the spelling of the returned path, even if another worker finds the file first. A failed refresh leaves the previous snapshot intact. There is no file watcher or persistent cache. For background work, pass a fresh `CancellationToken` to `snapshot_cancellable`, `refresh_cancellable` or `top_k_cancellable` and cancel it from the UI.
 
 ## Why is a file missing?
 

@@ -422,3 +422,51 @@ fn legacy_directory_deny_rules_still_protect_descendants() {
         );
     }
 }
+
+#[cfg(feature = "fuzzy")]
+#[test]
+fn snapshot_uses_first_containing_root_for_mixed_path_spellings() {
+    // Force the outer root to supply the hit, then let both walkers race.
+    // Use the existing fixture so the test never changes the process cwd.
+    let outer = std::env::current_dir().unwrap().join("tests/fixtures");
+    let inner = Path::new("tests/fixtures/subdir");
+    let file = inner.join("nested.rs");
+    for threads in [1, 2] {
+        for min_depth in [2, 0] {
+            let mut snapshot = Search::in_dir(inner)
+                .also_in(&outer)
+                .name_exact("nested.rs")
+                .min_depth(min_depth)
+                .threads(threads)
+                .snapshot()
+                .unwrap();
+            for _ in 0..2 {
+                assert_eq!(snapshot.len(), 1);
+                assert!(snapshot.top_k("subdir/", 5).is_empty());
+                assert_eq!(snapshot.top_k("nested", 5), [file.as_path()]);
+                snapshot.refresh().unwrap();
+            }
+        }
+        let explicit = Search::in_dir(&file)
+            .also_in(&outer)
+            .name_exact("nested.rs")
+            .min_depth(1)
+            .threads(threads)
+            .snapshot()
+            .unwrap();
+        assert_eq!(explicit.top_k("", 1), [file.as_path()]);
+        assert_eq!(explicit.top_k("nested", 1), [file.as_path()]);
+        assert!(explicit.top_k("subdir/", 1).is_empty());
+
+        let reversed = Search::in_dir(&outer)
+            .also_in(inner)
+            .name_exact("nested.rs")
+            .threads(threads)
+            .snapshot()
+            .unwrap();
+        assert_eq!(
+            reversed.top_k("subdir/", 5),
+            [outer.join("subdir/nested.rs")]
+        );
+    }
+}
