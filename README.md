@@ -1,242 +1,142 @@
-[![bloom-banner-01-light-tags-1500x500](https://github.com/user-attachments/assets/31139b9d-1b89-44e8-b563-5bb7ba150b7b)](https://bloom.parthjadhav.com)
+# Rust Search
 
-<div align="center">
-
-![Group 1](https://user-images.githubusercontent.com/42001064/198829818-c4035432-8721-45e1-ba2d-4d2eb6d0c584.svg)
-
-Blazingly fast file search crate built in Rust 🔥
-
-[![Version info](https://img.shields.io/crates/v/rust_search.svg)](https://crates.io/crates/rust_search)
-[![Downloads](https://img.shields.io/crates/d/rust_search.svg)](https://crates.io/crates/rust_search)
+[![crates.io](https://img.shields.io/crates/v/rust_search.svg)](https://crates.io/crates/rust_search)
 [![Documentation](https://docs.rs/rust_search/badge.svg)](https://docs.rs/rust_search)
-[![License](https://img.shields.io/crates/l/rust_search.svg)](https://github.com/parthjadhav/rust_search/blob/master/LICENSE-MIT)
+[![CI](https://github.com/ParthJadhav/Rust_Search/actions/workflows/ci.yml/badge.svg)](https://github.com/ParthJadhav/Rust_Search/actions/workflows/ci.yml)
+[![License](https://img.shields.io/crates/l/rust_search.svg)](https://github.com/ParthJadhav/Rust_Search/blob/master/LICENSE-MIT)
 
-</div>
-
-## 📦 Usage
-
-Please report any problems you encounter when using rust search here: [Issues](https://github.com/ParthJadhav/rust_search/issues)
-
-The latest release published on crates.io is `2.1.0`. Add it with:
+Find files by name, path or metadata in a Rust application. Stop at the first match, stream a large tree in parallel, or search a snapshot as someone types.
 
 ```sh
 cargo add rust_search
 ```
 
-or add it to Cargo.toml:
+The examples here use **2.2** and Rust 1.88 or later. Check the version Cargo selected. For 2.1, use the [2.1 API](https://docs.rs/rust_search/2.1.0/rust_search/). To try the source before a registry release, use a local checkout with `cargo add rust_search --path ../Rust_Search`.
 
-```toml
-[dependencies]
-rust_search = "2.1.0"
-```
+## Find route files
 
-The `git_ignore`, `exclude_dirs` and capturing `custom_filter` examples below use APIs that are on `master` but not yet published. To try them before the next release, depend on the repository instead:
-
-```toml
-[dependencies]
-rust_search = { git = "https://github.com/ParthJadhav/Rust_Search" }
-```
-
-## Examples
-
-- General use
+Find `route.js` and `route.ts` under a project. Skip dependency and build directories before descending into them.
 
 ```rust
-use rust_search::SearchBuilder;
+use rust_search::Search;
 
-let search: Vec<String> = SearchBuilder::default()
-    .location("~/path/to/directory")
-    .search_input("what to search")
-    .more_locations(vec!["/anotherPath/to/search", "/keepAddingIfYouWant/"])
-    .limit(1000) // results to return
-    .ext("extension")
-    .strict()
-    .depth(1)
-    .ignore_case()
-    .hidden()
-    .build()
-    .collect();
+let routes = Search::in_dir(".")
+    .name_exact("route")
+    .extensions(["js", "ts"])
+    .exclude_dirs(["node_modules", "target"]);
 
-for path in search {
-    println!("{}", path);
+for entry in routes.walk()? {
+    println!("{}", entry?.path().display());
 }
+# Ok::<(), rust_search::SearchError>(())
 ```
 
-- Sort the output by similarity with the input
+`walk()` is lazy by default. It returns native directory entries and reports errors. Use `.next().transpose()?` to get the first match, or `.sorted_paths()?` for a reproducible list.
+
+## Pick the right filter
+
+| I need | Method |
+|---|---|
+| A filename from a user, including punctuation | `.name_contains("report[1]")` |
+| A full name or a stem with explicit extensions | `.name_exact("Cargo.toml")` or `.name_exact("route").extensions(["ts"])` |
+| A filename regex | `.name_regex(r"^report-[0-9]+\.csv$")` |
+| A pattern relative to each root | `.glob("src/**/*.rs").exclude_glob("**/generated/**")` |
+| Recent files under a size cap | `.modified_within(Duration::from_secs(3600)).max_file_size(1_048_576_u64)` |
+| Another root | `.also_in("../shared")` |
+| A directory, including a macOS app bundle | `.directories().extensions(["app"])` |
+| A custom result predicate | `.custom_filter(\|entry\| entry.depth() > 1)` |
+
+Name methods replace the previous name filter. Extension methods replace the previous extension list. Repeated include globs are alternatives. Exclusions win. Other filters combine with AND.
+
+## Search as someone types
+
+Enable the optional matcher with `cargo add rust_search --features fuzzy` on 2.2. A snapshot reads paths once and holds them in memory. A session reuses matches while an ASCII query grows. Each edit ranks the surviving paths, including matches outside the previous top five.
 
 ```rust
-use rust_search::{SearchBuilder, similarity_sort};
+# #[cfg(feature = "fuzzy")] {
+use rust_search::Search;
 
-let search_input = "fly";
-let mut search: Vec<String> = SearchBuilder::default()
-    .location("~/Desktop/")
-    .search_input(search_input)
-    .depth(1)
-    .ignore_case()
-    .build()
-    .collect();
-
-similarity_sort(&mut search, &search_input);
-for path in search {
-    println!("{:?}", path);
+let mut files = Search::in_dir("src").snapshot()?;
+let mut picker = files.session();
+for query in ["s", "se", "srch"] {
+    for path in picker.top_k(query, 5) {
+        println!("{}", path.display());
+    }
 }
+files.refresh()?; // explicit rescan after filesystem changes
+# }
+# Ok::<(), rust_search::SearchError>(())
 ```
-> search **without** similarity sort
-> `["afly.txt", "bfly.txt", "flyer.txt", "fly.txt"]`
 
-> search **with** similarity sort
-> `["fly.txt", "flyer.txt", "afly.txt", "bfly.txt",]`
+Use `limit(5)` for **any five** paths. Use `top_k(query, 5)` for the **best five**. Snapshots reject a traversal limit. Ranking uses [Nucleo](https://docs.rs/nucleo-matcher/) on relative paths with a preference for exact filenames and stems. When roots overlap, the first containing root sets the searchable text and the spelling of the returned path, even if another worker finds the file first. A failed refresh leaves the previous snapshot intact. There is no file watcher or persistent cache. For background work, pass a fresh `CancellationToken` to `snapshot_cancellable`, `refresh_cancellable` or `top_k_cancellable` and cancel it from the UI.
 
-- To get all the files with a specific extension in a directory, use:
+## Why is a file missing?
+
+By default, searches skip hidden entries and use the [ignore](https://docs.rs/ignore/) walker's repository rules. A directory root is searched even when explicitly named with a hidden path. A file root is eligible at depth zero. Include and exclude globs match its filename. Directory exclusions prune child directories and leave explicitly supplied directory roots traversable. Root symlinks may be followed by the walker. Below the root, symlink traversal is off unless enabled.
+
+```rust
+use rust_search::Search;
+
+let query = Search::in_dir(".").extensions(["rs"]);
+println!("{:?}", query.explain("src/lib.rs")?);
+# Ok::<(), rust_search::SearchError>(())
+```
+
+- `.hidden()` includes hidden entries. Ignore rules still apply.
+- `.git_ignore(false)` disables local `.gitignore` rules. Global Git rules, repository excludes and `.ignore` can still hide paths.
+- `.standard_filters(false)` switches off the standard hidden and ignore filters, including parent rules. It can expose sensitive paths such as `.env` and `.git`.
+- `.exclude_dir("vendor")` prunes a child directory by name. `.custom_filter(...)` only decides whether to return an entry.
+- `explain` diagnoses an existing relative path under the first root, independently of result limits. It can run your custom predicates.
+
+## Streaming and errors
+
+```rust
+use rust_search::Search;
+
+let entries = Search::in_dir("src").threads(4).walk()?;
+let stop = entries.cancellation_token(); // send this handle to a UI or worker
+for result in entries {
+    match result {
+        Ok(entry) => println!("{}", entry.path().display()),
+        Err(error) => eprintln!("Search incomplete: {error}"),
+    }
+}
+# drop(stop);
+# Ok::<(), rust_search::SearchError>(())
+```
+
+- One thread walks lazily. Zero uses the walker's automatic parallelism. Explicit parallel counts range from 2 to 256. Parallel output is unordered and queues at most 256 results, in addition to traversal state and in-flight work.
+- Dropping the iterator signals parallel workers to stop. Active I/O and callbacks may finish. Calling `cancel()` on the handle stops consumption with a cancellation error. It cannot interrupt a blocking system call.
+- Multiple roots deduplicate matching absolute path spellings and use memory proportional to distinct hits. Symlink aliases and hard links can remain separate. Sorting and snapshots collect paths in memory.
+- `walk()?` validates the query. Each item can report traversal, ignore-file, metadata or filter errors. Propagate errors with `?` when partial results are unacceptable. Name regexes, literal name filters and fuzzy ranking use lossy text for non-UTF-8 names. Keep the native path for opening files and use a custom predicate for byte-exact matching.
+
+## Coming from another API
+
+| Starting point | Rust Search equivalent |
+|---|---|
+| `fd -t f -e rs` | `Search::in_dir(".").extensions(["rs"]).ignore_case()` |
+| `glob("src/**/*.rs")` | `Search::in_dir(".").glob("src/**/*.rs")` |
+| `walkdir` with a filename check | `Search::in_dir(".").name_exact("Cargo.toml")` |
+| A parallel `ignore` visitor | `Search::in_dir(".").threads(0).walk()?` |
+
+These recipes express the same intent. Defaults differ across tools, especially ignore sources, hidden files, links and ordering. This library searches paths and metadata. It does not read file contents.
+
+### Existing 2.x callers
+
+`SearchBuilder::default()` retains mixed entry types, including matching roots. `search_input` and `ext` retain regex support, including `ext("(js|ts)")`. Invalid legacy syntax falls back to literal text. Use explicit literal methods for user input. `build()` and `build_paths()` skip errors. Use `build_results()` for fallible paths. These three methods default to parallel traversal except on Linux musl, where they use a lazy walk. Set `.threads(0)` to opt in to automatic parallelism there.
+
+**Migrating a directory blacklist?** With the legacy `SearchBuilder::default().build()` and no explicit entry type, predicates also prune rejected child directories. With `Search::in_dir`, explicit entry types or native iterators, predicates select results only. Move any directory restrictions to `exclude_dirs` or `exclude_glob` before switching.
 
 ```rust
 use rust_search::SearchBuilder;
 
-let files: Vec<String> = SearchBuilder::default()
-    .location("/path/to/directory")
-    .ext("file_extension")
+let paths: Vec<String> = SearchBuilder::default()
+    .location("src")
+    .ext("rs")
     .build()
     .collect();
 ```
 
-- To get all the files in a directory, use:
+[API reference](https://docs.rs/rust_search) · [Examples](https://github.com/ParthJadhav/Rust_Search/tree/master/examples) · [Benchmarks](https://github.com/ParthJadhav/Rust_Search/blob/master/BENCHMARKS.md) · [Release notes](https://github.com/ParthJadhav/Rust_Search/blob/master/CHANGELOG.md) · [Report an issue](https://github.com/ParthJadhav/Rust_Search/issues)
 
-```rust
-use rust_search::SearchBuilder;
-
-let files: Vec<String> = SearchBuilder::default()
-    .location("/path/to/directory")
-    .depth(1)
-    .build()
-    .collect();
-```
-
-- To include files ignored by `.gitignore`, use:
-
-```rust
-use rust_search::SearchBuilder;
-
-let files: Vec<String> = SearchBuilder::default()
-    .location("/path/to/directory")
-    .git_ignore(false)
-    .build()
-    .collect();
-```
-
-- To skip expensive directories while walking, use:
-
-```rust
-use rust_search::SearchBuilder;
-
-let files: Vec<String> = SearchBuilder::default()
-    .location("/path/to/directory")
-    .exclude_dirs(["node_modules", "target"])
-    .build()
-    .collect();
-```
-
-To filter files by `date_created`, `date_modified`, `file_size` and/or `custom_filter`, use:
-
-```rust
-use rust_search::{FileSize, FilterExt, SearchBuilder};
-use std::time::{Duration, SystemTime};
-
-let search: Vec<String> = SearchBuilder::default()
-		.location("~/path/to/directory")
-		.file_size_greater(FileSize::Kilobyte(200.0))
-		.file_size_smaller(FileSize::Megabyte(10.0))
-		.created_after(SystemTime::now() - Duration::from_secs(3600 * 24 * 10))
-		.created_before(SystemTime::now())
-		.modified_after(SystemTime::now() - Duration::from_secs(3600 * 24 * 5))
-		.custom_filter(|dir| dir.metadata().unwrap().is_file())
-		.custom_filter(|dir| !dir.metadata().unwrap().permissions().readonly())
-		.build()
-		.collect();
-```
-
-Custom filters can capture values from their environment:
-
-```rust
-use rust_search::{FilterExt, SearchBuilder};
-
-let suffix = ".rs".to_string();
-let search: Vec<String> = SearchBuilder::default()
-    .location("~/path/to/directory")
-    .custom_filter(move |dir| dir.path().to_string_lossy().ends_with(&suffix))
-    .build()
-    .collect();
-```
-
-👉 For more examples, please refer to the [Documentation](https://docs.rs/rust_search/latest/rust_search/)
-
-## ⚙️ Benchmarks
-
-The difference in sample size is due to the fact that fd and glob are different tools and have different use cases. fd is a command line tool that searches for files and directories. glob is a library that can be used to search for files and directories. The benchmark is done on a `MacBook` Air M2, 16 GB Unified memory.
-
-Benchmarks are done using [hyperfine](https://github.com/sharkdp/hyperfine),
-Benchmarks files are available in the [benchmarks](https://drive.google.com/drive/folders/1ug6ojNixS5jAe6Lh6M0o2d3tku73zQ9w?usp=sharing) drive folder.
-
-### - Rust Search vs Glob
-
-The benchmark was done on a directories containing 300K files.
-
-| Command / Library | Mean \[s] | Min \[s] | Max \[s] | Relative |
-|:---|---:|---:|---:|---:|
-| `rust_search` | 1.317 ± 0.002 | 1.314 | 1.320 | 1.00 |
-| `glob` | 22.728 ± 0.023 | 22.690 | 22.746 | 17.25 ± 0.03 |
-
----
-
-### - Rust Search vs FD
-
-The benchmark was done on a directories containing 45K files.
-
-| Command / Library | Mean \[ms] | Min \[ms] | Max \[ms] | Relative |
-|:---|---:|---:|---:|---:|
-| `rust_search` | 680.5 ± 2.1 | 678.3 | 683.6 | 1.00 |
-| `fd -e .js` | 738.7 ± 10.2 | 720.8 | 746.7 | 1.09 ± 0.02 |
-
----
-
-### Results:-
-
-```diff
-+ rust_search is 17.25 times faster than Glob.
-
-+ rust_search** is 1.09 times faster than FD.
-```
-
-## 👨‍💻 Contributors
-
-Any contributions would be greatly valued as this library is still in its early stages.
-
-- Documentation
-- Benchmarks
-- Implementation guidelines
-- Code Improvement
-
-If you want to contribute to this project, please follow the steps below:
-
-1. Fork the project
-2. Clone the forked repository
-3. Create a feature branch
-4. Make changes to the code
-5. Commit the changes
-6. Push the changes to the forked repository
-7. Create a pull request
-8. Wait for the pull request to be reviewed and merged (if approved)
-
-## License
-
-This project is licensed under the terms of the MIT license.
-
-## Discord server & Linkedin
-
-Click the button below to join the discord server or Linkedin
-
-<a href="https://discord.gg/hqDPyNb9m3" target="_blank"><img src="https://user-images.githubusercontent.com/42001064/126635148-9a736436-5a6d-4298-8d8e-acda11aec74c.png" alt="Join Discord Server" width="180px" ></a>
-<a href="https://www.linkedin.com/in/parthjadhav04" target="_blank"><img src="https://img.shields.io/badge/Linkedin-blue?style=flat-square&logo=linkedin" alt="Connect on Linkedin" width="180px" height="58"></a>
-
-## Author
-
-Created by [Parth Jadhav](https://www.parthjadhav.com/).
+Created by [Parth Jadhav](https://www.parthjadhav.com/). Released under the MIT license.

@@ -1,330 +1,140 @@
-use rust_search::{similarity_sort, SearchBuilder};
-use std::fs;
-use std::io::Write;
-use std::path::PathBuf;
-use std::time::{Duration, Instant};
+//! Controlled release-mode comparison. See BENCHMARKS.md.
+use rust_search::Search;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 
-const WARMUP_ITERS: usize = 1;
-const BENCH_ITERS: usize = 3;
-
-fn median(times: &mut [Duration]) -> Duration {
-    times.sort();
-    times[times.len() / 2]
-}
-
-/// Create a controlled test directory with many files for benchmarking.
-fn create_test_dir(num_dirs: usize, files_per_dir: usize) -> PathBuf {
-    let dir = std::env::temp_dir().join("rust_search_bench");
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-
-    let extensions = [
-        "rs", "txt", "md", "json", "toml", "yaml", "py", "js", "ts", "css",
-    ];
-
-    for d in 0..num_dirs {
-        let subdir = dir.join(format!("dir_{d:04}"));
-        fs::create_dir_all(&subdir).unwrap();
-        for f in 0..files_per_dir {
-            let ext = extensions[f % extensions.len()];
-            let filename = format!("file_{f:04}.{ext}");
-            let path = subdir.join(&filename);
-            let mut file = fs::File::create(&path).unwrap();
-            let _ = file.write_all(b"content");
-        }
-    }
-
-    dir
-}
-
-fn run_bench<F: Fn() -> Vec<String>>(
-    label: &str,
-    warmup: usize,
-    iters: usize,
-    f: F,
-) -> (usize, Duration) {
-    for _ in 0..warmup {
-        let _ = f();
-    }
-
-    let mut times = Vec::with_capacity(iters);
-    let mut count = 0;
-    for _ in 0..iters {
+fn measure<T>(label: &str, mut run: impl FnMut() -> T, verify: impl Fn(T)) {
+    let mut times = Vec::new();
+    for trial in 0..13 {
         let start = Instant::now();
-        let results = f();
-        times.push(start.elapsed());
-        count = results.len();
+        let result = run();
+        let elapsed = start.elapsed();
+        verify(result);
+        if trial >= 2 {
+            times.push(elapsed);
+        }
     }
-
-    let med = median(&mut times);
-    eprintln!("{label:<28} {count:>8} results, median {med:>12.3?}");
-    (count, med)
+    times.sort_unstable();
+    println!(
+        "{label:32} median {:>11.3?}  range {:>11.3?} .. {:>11.3?}",
+        times[5], times[0], times[10]
+    );
 }
 
-fn run_sort_bench(
-    label: &str,
-    base_results: &[String],
-    input: &str,
-    warmup: usize,
-    iters: usize,
-) -> (usize, Duration) {
-    let count = base_results.len();
-
-    for _ in 0..warmup {
-        let mut results = base_results.to_vec();
-        similarity_sort(&mut results, input);
-    }
-
-    let mut times = Vec::with_capacity(iters);
-    for _ in 0..iters {
-        let mut results = base_results.to_vec();
-        let start = Instant::now();
-        similarity_sort(&mut results, input);
-        times.push(start.elapsed());
-    }
-
-    let med = median(&mut times);
-    eprintln!("{label:<28} {count:>8} items,   median {med:>12.3?}");
-    (count, med)
-}
-
-fn main() {
-    let arg = std::env::args().nth(1).unwrap_or_default();
-    match arg.as_str() {
-        "search" => {
-            let home = dirs::home_dir().unwrap();
-            run_bench("search", WARMUP_ITERS, BENCH_ITERS, || {
-                SearchBuilder::default()
-                    .location(&home)
-                    .ext("rs")
-                    .build()
-                    .collect()
-            });
-        }
-        "limit" => {
-            let home = dirs::home_dir().unwrap();
-            run_bench("limit", WARMUP_ITERS, BENCH_ITERS, || {
-                SearchBuilder::default()
-                    .location(&home)
-                    .ext("rs")
-                    .limit(100)
-                    .build()
-                    .collect()
-            });
-        }
-        "sort" => {
-            let home = dirs::home_dir().unwrap();
-            let base: Vec<String> = SearchBuilder::default()
-                .location(&home)
-                .ext("rs")
-                .build()
-                .collect();
-            run_sort_bench("sort", &base, "main", WARMUP_ITERS, BENCH_ITERS);
-        }
-        "all" => {
-            let home = dirs::home_dir().unwrap();
-
-            eprintln!("=== Home directory benchmarks ===\n");
-
-            run_bench("home/ext_only (.rs)", WARMUP_ITERS, BENCH_ITERS, || {
-                SearchBuilder::default()
-                    .location(&home)
-                    .ext("rs")
-                    .build()
-                    .collect()
-            });
-            run_bench(
-                "home/ext+limit (.rs, 100)",
-                WARMUP_ITERS,
-                BENCH_ITERS,
-                || {
-                    SearchBuilder::default()
-                        .location(&home)
-                        .ext("rs")
-                        .limit(100)
-                        .build()
-                        .collect()
-                },
-            );
-
-            let base: Vec<String> = SearchBuilder::default()
-                .location(&home)
-                .ext("rs")
-                .build()
-                .collect();
-            run_sort_bench("home/sort", &base, "main", WARMUP_ITERS, BENCH_ITERS);
-
-            // Controlled benchmarks
-            eprintln!("\n=== Controlled (100,000 files) ===\n");
-            let dir = create_test_dir(500, 200);
-
-            run_bench("ctrl/ext_only (.rs)", WARMUP_ITERS, BENCH_ITERS, || {
-                SearchBuilder::default()
-                    .location(&dir)
-                    .ext("rs")
-                    .build()
-                    .collect()
-            });
-            run_bench(
-                "ctrl/ext+input (file_00.rs)",
-                WARMUP_ITERS,
-                BENCH_ITERS,
-                || {
-                    SearchBuilder::default()
-                        .location(&dir)
-                        .search_input("file_00")
-                        .ext("rs")
-                        .build()
-                        .collect()
-                },
-            );
-
-            let ctrl_base: Vec<String> = SearchBuilder::default()
-                .location(&dir)
-                .ext("rs")
-                .build()
-                .collect();
-            run_sort_bench(
-                "ctrl/sort",
-                &ctrl_base,
-                "file_0042",
-                WARMUP_ITERS,
-                BENCH_ITERS,
-            );
-
-            let _ = fs::remove_dir_all(&dir);
-
-            eprintln!("\n=== Done ===");
-        }
-        "system" => {
-            eprintln!("=== Full system benchmarks (searching from /) ===");
-            eprintln!("=== {} iters, {} warmup ===\n", BENCH_ITERS, WARMUP_ITERS);
-
-            // 1. Search for .rs files across the entire system
-            let (rs_count, _) =
-                run_bench("system/ext_only (.rs)", WARMUP_ITERS, BENCH_ITERS, || {
-                    SearchBuilder::default()
-                        .location("/")
-                        .ext("rs")
-                        .build()
-                        .collect()
-                });
-
-            // 2. Search for .txt files (typically many more)
-            run_bench("system/ext_only (.txt)", WARMUP_ITERS, BENCH_ITERS, || {
-                SearchBuilder::default()
-                    .location("/")
-                    .ext("txt")
-                    .build()
-                    .collect()
-            });
-
-            // 3. Search for .py files
-            run_bench("system/ext_only (.py)", WARMUP_ITERS, BENCH_ITERS, || {
-                SearchBuilder::default()
-                    .location("/")
-                    .ext("py")
-                    .build()
-                    .collect()
-            });
-
-            // 4. Search with regex pattern + extension
-            run_bench(
-                "system/regex+ext (main*.rs)",
-                WARMUP_ITERS,
-                BENCH_ITERS,
-                || {
-                    SearchBuilder::default()
-                        .location("/")
-                        .search_input("main")
-                        .ext("rs")
-                        .build()
-                        .collect()
-                },
-            );
-
-            // 5. Search with limit
-            run_bench(
-                "system/ext+limit (.rs, 1000)",
-                WARMUP_ITERS,
-                BENCH_ITERS,
-                || {
-                    SearchBuilder::default()
-                        .location("/")
-                        .ext("rs")
-                        .limit(1000)
-                        .build()
-                        .collect()
-                },
-            );
-
-            // 6. Search for all files (no filter)
-            run_bench("system/no_filter (all)", WARMUP_ITERS, BENCH_ITERS, || {
-                SearchBuilder::default().location("/").build().collect()
-            });
-
-            // 7. Similarity sort on the .rs results
-            if rs_count > 0 {
-                let rs_results: Vec<String> = SearchBuilder::default()
-                    .location("/")
-                    .ext("rs")
-                    .build()
-                    .collect();
-                run_sort_bench(
-                    "system/sort (.rs results)",
-                    &rs_results,
-                    "main",
-                    WARMUP_ITERS,
-                    BENCH_ITERS,
-                );
+fn suite(dirs: usize, files: usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut expected = Vec::new();
+    for i in 0..dirs {
+        let sub = root.join(format!("project_{i:04}"));
+        fs::create_dir(&sub).unwrap();
+        for j in 0..files {
+            let path = if j % 10 == 0 {
+                sub.join(format!("user_{j:04}.rs"))
+            } else {
+                sub.join(format!("other_{j:04}.txt"))
+            };
+            fs::write(&path, []).unwrap();
+            if j % 10 == 0 {
+                expected.push(path);
             }
-
-            // 8. Search hidden files
-            run_bench("system/hidden (.conf)", WARMUP_ITERS, BENCH_ITERS, || {
-                SearchBuilder::default()
-                    .location("/")
-                    .ext("conf")
-                    .hidden()
-                    .build()
-                    .collect()
-            });
-
-            // 9. Strict match
-            run_bench(
-                "system/strict (Cargo.toml)",
-                WARMUP_ITERS,
-                BENCH_ITERS,
-                || {
-                    SearchBuilder::default()
-                        .location("/")
-                        .search_input("Cargo")
-                        .ext("toml")
-                        .strict()
-                        .build()
-                        .collect()
-                },
-            );
-
-            // 10. Case-insensitive search
-            run_bench(
-                "system/icase (readme.md)",
-                WARMUP_ITERS,
-                BENCH_ITERS,
-                || {
-                    SearchBuilder::default()
-                        .location("/")
-                        .search_input("readme")
-                        .ext("md")
-                        .ignore_case()
-                        .build()
-                        .collect()
-                },
-            );
-
-            eprintln!("\n=== Done ===");
-        }
-        _ => {
-            eprintln!("Usage: bench_search [search|limit|sort|all|system]");
         }
     }
+    expected.sort_unstable();
+    let verify = |mut results: Vec<PathBuf>| {
+        results.sort_unstable();
+        assert_eq!(results, expected);
+    };
+    let rs = |p: &Path| p.extension().is_some_and(|s| s == "rs");
+    println!("{} files / {} matches", dirs * files, expected.len());
+    for n in [1, 0] {
+        let q = || Search::in_dir(root).extensions(["rs"]).threads(n);
+        let mode = if n == 1 { "lazy" } else { "parallel" };
+        measure(
+            &format!("rust_search {mode}"),
+            || {
+                q().walk()
+                    .unwrap()
+                    .map(|e| e.unwrap().into_path())
+                    .collect()
+            },
+            verify,
+        );
+        measure(
+            &format!("first hit {mode}"),
+            || q().walk().unwrap().next().unwrap().unwrap().into_path(),
+            |p| assert!(expected.binary_search(&p).is_ok()),
+        );
+    }
+    measure(
+        "walkdir",
+        || {
+            walkdir::WalkDir::new(root)
+                .into_iter()
+                .map(Result::unwrap)
+                .filter(|e| e.file_type().is_file() && rs(e.path()))
+                .map(walkdir::DirEntry::into_path)
+                .collect()
+        },
+        verify,
+    );
+    measure(
+        "glob",
+        || {
+            glob::glob(&format!(
+                "{}/**/*.rs",
+                glob::Pattern::escape(root.to_str().unwrap())
+            ))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+        },
+        verify,
+    );
+    measure(
+        "ignore parallel",
+        || {
+            let (tx, rx) = crossbeam_channel::unbounded();
+            ignore::WalkBuilder::new(root).build_parallel().run(|| {
+                Box::new(|entry| {
+                    let e = entry.unwrap();
+                    if e.file_type().unwrap().is_file() && rs(e.path()) {
+                        tx.send(e.into_path()).unwrap();
+                    }
+                    ignore::WalkState::Continue
+                })
+            });
+            drop(tx);
+            rx.into_iter().collect()
+        },
+        verify,
+    );
+    #[cfg(feature = "fuzzy")]
+    {
+        let snapshot = Search::in_dir(root).threads(0).snapshot().unwrap();
+        assert_eq!(snapshot.len(), dirs * files);
+        let queries = ["u", "us", "use", "user", "user_0"];
+        let reference = queries.map(|q| snapshot.top_k(q, 5));
+        measure(
+            "five edits, warm snapshot",
+            || {
+                let mut session = snapshot.session();
+                queries.map(|q| session.top_k(q, 5))
+            },
+            |v| assert_eq!(v, reference),
+        );
+    }
+    // Let cancelled background walkers finish before the fixture disappears.
+    std::thread::sleep(Duration::from_millis(25));
+}
+fn main() {
+    if !std::env::args().any(|arg| arg == "controlled") {
+        eprintln!("cargo bench --all-features --bench bench_search -- controlled");
+        return;
+    }
+    suite(10, 100);
+    suite(500, 200);
 }

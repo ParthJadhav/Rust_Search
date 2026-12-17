@@ -1,11 +1,6 @@
 use super::SearchBuilder;
 use ignore::DirEntry;
-use std::{
-    cmp::Ordering,
-    panic::{RefUnwindSafe, UnwindSafe},
-    sync::Arc,
-    time::SystemTime,
-};
+use std::{cmp::Ordering, sync::Arc, time::SystemTime};
 
 /// Custom filter fn to expose the dir entry directly.
 ///
@@ -14,8 +9,7 @@ use std::{
 /// function explicitly.
 pub type FilterFn = fn(&DirEntry) -> bool;
 
-type CustomFilter =
-    Arc<dyn Fn(&DirEntry) -> bool + Send + Sync + UnwindSafe + RefUnwindSafe + 'static>;
+type CustomFilter = Arc<dyn Fn(&DirEntry) -> bool + Send + Sync + 'static>;
 
 #[derive(Clone)]
 pub enum FilterType {
@@ -28,35 +22,64 @@ pub enum FilterType {
 impl FilterType {
     pub(crate) fn custom<F>(f: F) -> Self
     where
-        F: Fn(&DirEntry) -> bool + Send + Sync + UnwindSafe + RefUnwindSafe + 'static,
+        F: Fn(&DirEntry) -> bool + Send + Sync + 'static,
     {
         Self::Custom(Arc::new(f))
     }
-
-    pub fn apply(&self, dir: &DirEntry) -> bool {
-        if let Ok(m) = dir.metadata() {
-            match self {
-                Self::Created(cmp, time) => {
-                    if let Ok(created) = m.created() {
-                        return created.cmp(time) == *cmp;
-                    }
-                }
-                Self::Modified(cmp, time) => {
-                    if let Ok(modified) = m.modified() {
-                        return modified.cmp(time) == *cmp;
-                    }
-                }
-                Self::FileSize(cmp, size_in_bytes) => {
-                    return m.len().cmp(size_in_bytes) == *cmp;
-                }
-                Self::Custom(f) => return f(dir),
-            }
-        }
-        false
-    }
 }
 
-/// enum to easily convert between `byte_sizes`
+// Metadata is fetched at most once, and only after cheap name/type checks.
+pub fn matches_all(
+    entry: &DirEntry,
+    query: &SearchBuilder,
+    now: SystemTime,
+) -> Result<bool, crate::SearchError> {
+    let filters = &query.filters;
+    let size = query
+        .max_bytes
+        .filter(|_| entry.file_type().is_some_and(|t| t.is_file()));
+    let needs_meta = size.is_some()
+        || query.recent.is_some()
+        || filters.iter().any(|f| !matches!(f, FilterType::Custom(_)));
+    let metadata = needs_meta.then(|| entry.metadata()).transpose()?;
+    let timestamp = |result: std::io::Result<SystemTime>| {
+        result.map_err(|source| crate::SearchError::Metadata {
+            path: entry.path().to_owned(),
+            source,
+        })
+    };
+    if let Some(m) = &metadata {
+        if size.is_some_and(|n| m.len() > n) {
+            return Ok(false);
+        }
+        if let Some(age) = query.recent {
+            if !now
+                .duration_since(timestamp(m.modified())?)
+                .is_ok_and(|elapsed| elapsed <= age)
+            {
+                return Ok(false);
+            }
+        }
+    }
+    for filter in filters {
+        let keep = match (filter, metadata.as_ref()) {
+            (FilterType::Custom(f), _) => {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(entry)))
+                    .map_err(|_| crate::SearchError::FilterPanicked)?
+            }
+            (FilterType::Created(order, t), Some(m)) => timestamp(m.created())?.cmp(t) == *order,
+            (FilterType::Modified(order, t), Some(m)) => timestamp(m.modified())?.cmp(t) == *order,
+            (FilterType::FileSize(order, n), Some(m)) => m.len().cmp(n) == *order,
+            _ => unreachable!("metadata filters require metadata"),
+        };
+        if !keep {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// File sizes in binary units. One kilobyte is 1024 bytes.
 #[derive(Debug, Clone)]
 pub enum FileSize {
     /// size in bytes
@@ -104,18 +127,18 @@ pub trait FilterExt {
     fn modified_at(self, t: SystemTime) -> Self;
     /// files modified after `t`: [`SystemTime`]
     fn modified_after(self, t: SystemTime) -> Self;
-    /// files smaller than `size_in_bytes`: [usize]
+    /// Files smaller than the supplied [`FileSize`].
     fn file_size_smaller(self, size: FileSize) -> Self;
-    /// files equal to `size_in_bytes`: [usize]
+    /// Files equal to the supplied [`FileSize`].
     fn file_size_equal(self, size: FileSize) -> Self;
-    /// files greater than `size_in_bytes`: [usize]
+    /// Files greater than the supplied [`FileSize`].
     fn file_size_greater(self, size: FileSize) -> Self;
     /// Custom filter that exposes the [`DirEntry`] directly.
     /// ```rust
-    /// use rust_search::{SearchBuilder, FilterExt};
+    /// use rust_search::SearchBuilder;
     ///
     /// let search: Vec<String> = SearchBuilder::default()
-    ///     .custom_filter(|dir| dir.metadata().unwrap().is_file())
+    ///     .custom_filter(|dir| dir.metadata().is_ok_and(|metadata| metadata.is_file()))
     ///     .build()
     ///     .collect();
     /// ```

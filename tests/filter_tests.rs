@@ -72,10 +72,26 @@ fn file_size_smaller_filter() {
 }
 
 #[test]
+fn max_file_size_skips_oversized_files_during_walk() {
+    let results: Vec<String> = SearchBuilder::default()
+        .location(fixtures_path())
+        .files()
+        .max_file_size(FileSize::Byte(0))
+        .build()
+        .collect();
+
+    assert!(
+        results.is_empty(),
+        "non-empty fixtures should be skipped: {results:?}"
+    );
+}
+
+#[test]
 fn custom_filter_works() {
     // Filter to only include files (not directories)
     let results: Vec<String> = SearchBuilder::default()
         .location(fixtures_path())
+        .files()
         .custom_filter(|dir| dir.metadata().map(|m| m.is_file()).unwrap_or(false))
         .build()
         .collect();
@@ -87,6 +103,7 @@ fn custom_filter_can_capture_environment() {
     let expected_file = String::from("nested.rs");
     let results: Vec<String> = SearchBuilder::default()
         .location(fixtures_path())
+        .files()
         .custom_filter(move |dir| {
             dir.path()
                 .file_name()
@@ -109,6 +126,7 @@ fn custom_filter_does_not_prune_directories() {
     let results: Vec<String> = SearchBuilder::default()
         .location(fixtures_path())
         .search_input("deep_file")
+        .files()
         .custom_filter(|dir| dir.metadata().map(|m| m.is_file()).unwrap_or(false))
         .build()
         .collect();
@@ -121,18 +139,18 @@ fn custom_filter_does_not_prune_directories() {
 }
 
 #[test]
-fn created_after_epoch_finds_files() {
-    // All files were created after UNIX epoch
-    let epoch = SystemTime::UNIX_EPOCH;
-    let results: Vec<String> = SearchBuilder::default()
-        .location(fixtures_path())
-        .created_after(epoch)
-        .build()
-        .collect();
-    assert!(
-        !results.is_empty(),
-        "All files should be created after epoch"
-    );
+fn created_after_epoch_respects_filesystem_support() {
+    let path = std::path::PathBuf::from(fixtures_path()).join("hello.rs");
+    let result = rust_search::Search::in_dir(&path)
+        .created_after(SystemTime::UNIX_EPOCH)
+        .sorted_paths();
+    match path.metadata().unwrap().created() {
+        Ok(_) => assert_eq!(result.unwrap(), [path]),
+        Err(_) => assert!(matches!(
+            result,
+            Err(rust_search::SearchError::Metadata { .. })
+        )),
+    }
 }
 
 #[test]

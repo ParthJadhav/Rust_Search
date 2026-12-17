@@ -1,66 +1,63 @@
 name: CI
-
 on:
   push:
-    branches: [ master ]
+    branches: [master]
   pull_request:
 
-env:
-  CARGO_TERM_COLOR: always
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  build-test:
+  test:
+    name: Tests (${{ matrix.target }})
     strategy:
       fail-fast: false
-
       matrix:
         include:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
           - os: macos-latest
-            target: x86_64-apple-darwin
-
-    name: Build & Test (${{ matrix.target }})
+            target: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
-
     env:
-      RA_TARGET: ${{ matrix.target }}
-
+      CARGO_BUILD_TARGET: ${{ matrix.target }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+      - run: rustup target add ${{ matrix.target }}
+      - run: cargo test --no-default-features
+      - run: cargo test --all-features
+      - run: cargo check --examples --all-features
 
-      - name: Install Rust toolchain
-        run: rustup toolchain install stable --target ${{ matrix.target }} --profile minimal
-
-      - name: Build
-        run: cargo build --verbose --target ${{ matrix.target }}
-
-      - name: Run tests
-        run: cargo test --verbose --target ${{ matrix.target }}
-
-  lint:
-    name: Lint & Format
-
+  quality:
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install Rust
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.88.0 --profile minimal
+      - run: cargo +1.88.0 check --all-targets --all-features
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --all-targets --all-features -- -D warnings
+      - run: cargo doc --no-deps --all-features
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - run: cargo package --all-features
+      - name: Test the packaged files, including examples and README
         run: |
-          rustup update stable
-          rustup default stable
-          rustup component add rustfmt
-          rustup component add clippy
+          cd target/package/rust_search-*/
+          cargo test --locked --all-features
 
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Run clippy
-        run: cargo clippy -- -D warnings
+  linux-performance:
+    name: Compare GNU and musl on the same fixture shape
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add x86_64-unknown-linux-musl
+      - run: cargo bench --bench bench_search --all-features --target x86_64-unknown-linux-gnu -- controlled
+      - run: cargo bench --bench bench_search --all-features --target x86_64-unknown-linux-musl -- controlled

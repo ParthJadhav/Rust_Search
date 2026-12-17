@@ -1,258 +1,383 @@
+use crate::{
+    matcher::{relative, Matcher},
+    SearchBuilder, SearchError,
+};
+use crossbeam_channel::{Receiver, RecvTimeoutError, SendTimeoutError};
+use ignore::{DirEntry, WalkBuilder, WalkState};
 use std::{
-    ffi::OsStr,
-    path::PathBuf,
+    collections::HashSet,
+    path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc,
     },
+    time::Duration,
 };
 
-use crate::{builder::SearchConfig, utils, SearchBuilder};
-use crossbeam_channel::Sender;
-use ignore::types::TypesBuilder;
-use ignore::{WalkBuilder, WalkState};
+/// A cloneable, one-way cancellation handle. Create a fresh handle for each query.
+#[derive(Clone, Default, Debug)]
+pub struct CancellationToken(Arc<AtomicBool>);
 
-/// Matcher strategy for the walk callback.
-enum Matcher {
-    /// The types pre-filter already handles extension matching; accept all entries.
-    AcceptAll,
-    /// Simple extension-only check (fallback when types filter setup failed).
-    ExtOnly(String),
-    /// Full regex matching on file names.
-    Regex(regex::Regex),
+impl CancellationToken {
+    /// Request cooperative cancellation. Active filesystem calls and callbacks
+    /// may finish before cancellation is observed.
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+    /// Whether cancellation has been requested.
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
 }
 
-/// A struct that holds the receiver for the search results
-///
-/// Can be iterated on to get the next element in the search results
-///
-/// # Examples
-///
-/// ## Iterate on the results
-///
-/// ```
-/// use rust_search::SearchBuilder;
-///
-/// let search = SearchBuilder::default()
-///     .location("src")
-///     .ext("rs")
-///     .depth(1)
-///     .build();
-///
-/// for path in search {
-///    println!("{:?}", path);
-/// }
-/// ```
-///
-/// ## Collect results into a vector
-///
-/// ```
-/// use rust_search::SearchBuilder;
-///
-/// let paths_vec: Vec<String> = SearchBuilder::default()
-///     .location("src")
-///     .ext("rs")
-///     .depth(1)
-///     .build()
-///     .collect();
-/// ```
-pub struct Search {
-    rx: Box<dyn Iterator<Item = String>>,
+/// 2.x convenience iterator over lossy display strings. See [`SearchBuilder::walk`].
+pub struct Search(pub(crate) SearchPaths);
+impl Search {
+    /// Search regular files below a root, respecting standard ignore rules.
+    ///
+    /// ```
+    /// use rust_search::Search;
+    /// let files = Search::in_dir("src").extensions(["rs"]).sorted_paths()?;
+    /// assert!(files.iter().any(|p| p.ends_with("lib.rs")));
+    /// # Ok::<(), rust_search::SearchError>(())
+    /// ```
+    pub fn in_dir(root: impl AsRef<Path>) -> SearchBuilder {
+        SearchBuilder::default().location(root).files()
+    }
 }
-
 impl Iterator for Search {
     type Item = String;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.rx.next()
+    fn next(&mut self) -> Option<String> {
+        self.0.next().map(|p| {
+            p.into_os_string()
+                .into_string()
+                .unwrap_or_else(|s| s.to_string_lossy().into_owned())
+        })
     }
 }
-
-impl Search {
-    /// Search for files in a given arguments
-    /// ### Arguments
-    /// * `config` - The search configuration assembled by [`SearchBuilder`]
-    pub(crate) fn new(config: SearchConfig) -> Self {
-        let SearchConfig {
-            search_location,
-            more_locations,
-            search_input,
-            file_ext,
-            depth,
-            limit,
-            options,
-            excluded_dirs,
-            filters,
-        } = config;
-        let search_input = search_input.as_deref();
-        let file_ext = file_ext.as_deref();
-        let mut walker = WalkBuilder::new(search_location);
-
-        // Use more threads than CPUs for I/O-bound work: while one thread
-        // waits for I/O, others can make progress.
-        let cpus = std::thread::available_parallelism().map_or(8, std::num::NonZero::get);
-        let thread_count = cpus * 2;
-
-        walker
-            .hidden(!options.include_hidden())
-            .git_ignore(options.respect_git_ignore())
-            .max_depth(depth)
-            .threads(thread_count);
-
-        // Pre-filter by extension using ignore's type system when possible.
-        // This avoids calling our callback for non-matching files.
-        let mut types_filter_active = false;
-        if let Some(ext) = file_ext {
-            let mut types = TypesBuilder::new();
-            if types.add("custom", &format!("*.{ext}")).is_ok() {
-                types.select("custom");
-                if let Ok(built) = types.build() {
-                    walker.types(built);
-                    types_filter_active = true;
-                }
-            }
-        }
-
-        // Determine the matcher strategy based on search parameters.
-        let matcher = build_matcher(
-            search_input,
-            file_ext,
-            options.strict(),
-            options.ignore_case(),
-            types_filter_active,
-        );
-
-        // Prune excluded directories at the walker level so their children are
-        // never visited.
-        if !excluded_dirs.is_empty() {
-            walker.filter_entry(move |entry| !is_excluded_dir(entry, &excluded_dirs));
-        }
-
-        if let Some(locations) = more_locations {
-            for location in locations {
-                walker.add(location);
-            }
-        }
-
-        let (tx, rx) = crossbeam_channel::unbounded::<String>();
-        let matcher = Arc::new(matcher);
-        let filters = Arc::new(filters);
-        let counter = Arc::new(AtomicUsize::new(0));
-
-        walker.build_parallel().run(|| {
-            let tx: Sender<String> = tx.clone();
-            let matcher = Arc::clone(&matcher);
-            let filters = Arc::clone(&filters);
-            let counter = Arc::clone(&counter);
-
-            Box::new(move |path_entry| {
-                if let Ok(entry) = path_entry {
-                    // Check match using borrowed path first, then convert to owned
-                    // only if matched (avoids allocation for non-matching entries).
-                    let is_match = match matcher.as_ref() {
-                        Matcher::AcceptAll => entry.file_type().is_some_and(|ft| !ft.is_dir()),
-                        Matcher::ExtOnly(ext) => {
-                            entry.path().extension() == Some(OsStr::new(ext.as_str()))
-                        }
-                        Matcher::Regex(reg_exp) => {
-                            entry.path().file_name().is_some_and(|file_name| {
-                                let file_name = file_name.to_string_lossy();
-                                reg_exp.is_match(&file_name)
-                            })
-                        }
-                    };
-                    if is_match {
-                        if !filters.iter().all(|f| f.apply(&entry)) {
-                            return WalkState::Continue;
-                        }
-
-                        if limit.is_none_or(|l| counter.fetch_add(1, Ordering::Relaxed) < l) {
-                            // Use into_path() for zero-copy PathBuf, then try zero-copy
-                            // String conversion (succeeds for valid UTF-8 paths).
-                            let path_string = entry
-                                .into_path()
-                                .into_os_string()
-                                .into_string()
-                                .unwrap_or_else(|os| os.to_string_lossy().into_owned());
-                            if tx.send(path_string).is_ok() {
-                                return WalkState::Continue;
-                            }
-                        }
-                        return WalkState::Quit;
-                    }
-                }
-                WalkState::Continue
-            })
-        });
-
-        // Drop the sender so the receiver knows when all results have been sent
-        drop(tx);
-
-        if let Some(limit) = limit {
-            Self {
-                rx: Box::new(rx.into_iter().take(limit)),
-            }
-        } else {
-            Self {
-                rx: Box::new(rx.into_iter()),
-            }
-        }
-    }
-}
-
-fn build_matcher(
-    search_input: Option<&str>,
-    file_ext: Option<&str>,
-    strict: bool,
-    ignore_case: bool,
-    types_filter_active: bool,
-) -> Matcher {
-    if search_input.is_none() && !strict && !ignore_case {
-        if file_ext.is_some() && types_filter_active {
-            // Types pre-filter handles extension matching; no additional check needed.
-            Matcher::AcceptAll
-        } else if let Some(ext) = file_ext {
-            // Fallback: simple extension comparison.
-            Matcher::ExtOnly(ext.to_owned())
-        } else {
-            Matcher::Regex(utils::build_regex_search_input(
-                search_input,
-                file_ext,
-                strict,
-                ignore_case,
-            ))
-        }
-    } else {
-        Matcher::Regex(utils::build_regex_search_input(
-            search_input,
-            file_ext,
-            strict,
-            ignore_case,
-        ))
-    }
-}
-
-fn is_excluded_dir(entry: &ignore::DirEntry, excluded_dirs: &[PathBuf]) -> bool {
-    if !entry.file_type().is_some_and(|ft| ft.is_dir()) {
-        return false;
-    }
-
-    excluded_dirs.iter().any(|excluded| {
-        if excluded.as_os_str().is_empty() {
-            return false;
-        }
-
-        if excluded.components().count() == 1 {
-            entry.file_name() == excluded.as_os_str()
-        } else {
-            entry.path().ends_with(excluded)
-        }
-    })
-}
-
 impl Default for Search {
-    /// Effectively just creates a [`WalkBuilder`] over the current directory
     fn default() -> Self {
         SearchBuilder::default().build()
     }
 }
+
+/// Native paths with errors skipped. See [`SearchBuilder::build_paths`].
+pub struct SearchPaths(pub(crate) SearchResults);
+impl Iterator for SearchPaths {
+    type Item = PathBuf;
+    fn next(&mut self) -> Option<PathBuf> {
+        self.0.by_ref().find_map(Result::ok)
+    }
+}
+impl Default for SearchPaths {
+    fn default() -> Self {
+        SearchBuilder::default().build_paths()
+    }
+}
+
+/// Native paths and errors. See [`SearchBuilder::build_results`].
+pub struct SearchResults(Result<Walk, Option<SearchError>>);
+impl SearchResults {
+    pub(crate) fn new(query: &SearchBuilder, legacy: bool) -> Self {
+        // In the same-runner benchmark, both ignore and this crate slowed
+        // down substantially with concurrent allocation on musl.
+        let default_threads = usize::from(cfg!(all(target_os = "linux", target_env = "musl")));
+        Self(Walk::new(query, query.threads.unwrap_or(default_threads), legacy).map_err(Some))
+    }
+}
+impl Iterator for SearchResults {
+    type Item = Result<PathBuf, SearchError>;
+    fn next(&mut self) -> Option<Self::Item> {
+        match &mut self.0 {
+            Ok(walk) => walk.next().map(|entry| entry.map(DirEntry::into_path)),
+            Err(error) => error.take().map(Err),
+        }
+    }
+}
+impl Default for SearchResults {
+    fn default() -> Self {
+        SearchBuilder::default().build_results()
+    }
+}
+
+type Item = Result<DirEntry, SearchError>;
+const CHECK: Duration = Duration::from_millis(20);
+const QUEUE: usize = 256;
+
+pub fn walker(q: &SearchBuilder) -> WalkBuilder {
+    let mut walker = WalkBuilder::new(&q.root);
+    for root in &q.extra {
+        walker.add(root);
+    }
+    walker
+        .standard_filters(q.standard)
+        .hidden(!q.hidden)
+        .git_ignore(q.git_ignore)
+        .follow_links(q.follow)
+        .same_file_system(q.same_fs)
+        .max_depth(q.depth);
+    walker
+}
+
+struct Serial {
+    iter: ignore::Walk,
+    matcher: Matcher,
+    pending: Option<DirEntry>,
+}
+
+impl Serial {
+    fn read(&mut self, stop: &CancellationToken) -> Option<Item> {
+        while !stop.is_cancelled() {
+            let entry = if let Some(entry) = self.pending.take() {
+                entry
+            } else {
+                let entry = match self.iter.next()? {
+                    Ok(e) => e,
+                    Err(e) => return Some(Err(e.into())),
+                };
+                if let Some(error) = entry.error().cloned() {
+                    self.pending = Some(entry);
+                    return Some(Err(error.into()));
+                }
+                entry
+            };
+            match self.matcher.matches(&entry) {
+                Ok(true) => return Some(Ok(entry)),
+                Ok(false) => {}
+                Err(error) => return Some(Err(error)),
+            }
+        }
+        None
+    }
+}
+
+fn parallel(
+    walker: WalkBuilder,
+    matcher: Matcher,
+    stop: CancellationToken,
+) -> Result<Receiver<Item>, SearchError> {
+    let (tx, rx) = crossbeam_channel::bounded(QUEUE);
+    std::thread::Builder::new()
+        .name("rust-search".into())
+        .spawn(move || {
+            let send = |mut item: Item| loop {
+                if stop.is_cancelled() {
+                    return WalkState::Quit;
+                }
+                match tx.try_send(item) {
+                    Ok(()) => return WalkState::Continue,
+                    Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                        return WalkState::Quit
+                    }
+                    Err(crossbeam_channel::TrySendError::Full(value)) => item = value,
+                }
+                match tx.send_timeout(item, CHECK) {
+                    Ok(()) => return WalkState::Continue,
+                    Err(SendTimeoutError::Disconnected(_)) => return WalkState::Quit,
+                    Err(SendTimeoutError::Timeout(value)) => item = value,
+                }
+            };
+            let run = || {
+                walker.build_parallel().run(|| {
+                    Box::new(|result| {
+                        // Check before matching, including on walks with zero hits.
+                        if stop.is_cancelled() {
+                            return WalkState::Quit;
+                        }
+                        let entry = match result {
+                            Ok(entry) => entry,
+                            Err(error) => return send(Err(error.into())),
+                        };
+                        if let Some(error) = entry.error() {
+                            if matches!(send(Err(error.clone().into())), WalkState::Quit) {
+                                return WalkState::Quit;
+                            }
+                        }
+                        match matcher.matches(&entry) {
+                            Ok(true) => send(Ok(entry)),
+                            Ok(false) => WalkState::Continue,
+                            Err(error) => send(Err(error)),
+                        }
+                    })
+                });
+            };
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err() {
+                send(Err(SearchError::WorkerPanicked));
+            }
+        })
+        .map_err(SearchError::Start)?;
+    Ok(rx)
+}
+
+enum Source {
+    Serial(Box<Serial>),
+    Parallel(Receiver<Item>),
+}
+
+/// Fallible stream of directory entries. Drop it to stop traversal, or use
+/// [`Self::cancellation_token`] to signal a running search from another thread.
+pub struct Walk {
+    source: Option<Source>,
+    stop: CancellationToken,
+    seen: Option<HashSet<PathBuf>>,
+    remaining: Option<usize>,
+}
+
+impl Walk {
+    pub(crate) fn new(
+        q: &SearchBuilder,
+        threads: usize,
+        legacy: bool,
+    ) -> Result<Self, SearchError> {
+        Self::with_token(q, threads, legacy, CancellationToken::default())
+    }
+
+    pub(crate) fn with_token(
+        q: &SearchBuilder,
+        threads: usize,
+        legacy: bool,
+        stop: CancellationToken,
+    ) -> Result<Self, SearchError> {
+        if stop.is_cancelled() {
+            return Err(SearchError::Cancelled);
+        }
+        if q.depth.is_some_and(|depth| depth < q.min_depth) {
+            return Err(SearchError::InvalidOptions("min_depth exceeds depth"));
+        }
+        if threads > 256 {
+            return Err(SearchError::InvalidOptions(
+                "at most 256 walker threads are supported",
+            ));
+        }
+        if std::iter::once(&q.root)
+            .chain(&q.extra)
+            .any(|p| p == Path::new("-"))
+        {
+            return Err(SearchError::InvalidOptions(
+                "use ./- to search a path named '-'",
+            ));
+        }
+        let mut matcher = Matcher::new(q)?;
+        // Preserve directory-deny predicates in existing 2.x string searches.
+        // A rejected directory must not expose descendants to legacy callers.
+        let prune = if legacy && !q.filters.is_empty() {
+            matcher.pruned_directories = true;
+            Some(q.clone())
+        } else {
+            None
+        };
+        let source = if q.limit == Some(0) {
+            None
+        } else {
+            let mut builder = walker(q);
+            if prune.is_some() || !q.excludes.is_empty() || !q.excluded_dirs.is_empty() {
+                let exclusions = Arc::clone(&matcher.exclusions);
+                let cancel = stop.clone();
+                let now = matcher.now;
+                builder.filter_entry(move |entry| {
+                    if cancel.is_cancelled() {
+                        return false;
+                    }
+                    // Only prune child directories. Matcher handles file globs.
+                    if entry.depth() == 0 || !entry.file_type().is_some_and(|t| t.is_dir()) {
+                        return true;
+                    }
+                    if exclusions.excludes(entry.path(), relative(entry), true) {
+                        return false;
+                    }
+                    prune.as_ref().is_none_or(|query| {
+                        crate::filter::matches_all(entry, query, now).unwrap_or(false)
+                    })
+                });
+            }
+            if threads == 1 {
+                Some(Source::Serial(Box::new(Serial {
+                    iter: builder.build(),
+                    matcher,
+                    pending: None,
+                })))
+            } else {
+                builder.threads(threads);
+                Some(Source::Parallel(parallel(builder, matcher, stop.clone())?))
+            }
+        };
+        Ok(Self {
+            source,
+            stop,
+            seen: (!q.extra.is_empty()).then(HashSet::new),
+            remaining: q.limit,
+        })
+    }
+
+    /// Get a handle to interrupt this walk. Explicit cancellation yields one
+    /// [`SearchError::Cancelled`] before the iterator ends.
+    pub fn cancellation_token(&self) -> CancellationToken {
+        self.stop.clone()
+    }
+
+    fn finish(&mut self) {
+        if matches!(self.source, Some(Source::Parallel(_))) {
+            self.stop.cancel();
+        }
+        self.source = None;
+    }
+}
+impl Drop for Walk {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+impl Iterator for Walk {
+    type Item = Result<DirEntry, SearchError>;
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let source = self.source.as_mut()?;
+            let item = if self.stop.is_cancelled() {
+                None
+            } else {
+                match source {
+                    Source::Serial(w) => w.read(&self.stop),
+                    Source::Parallel(rx) => match rx.try_recv().or_else(|_| rx.recv_timeout(CHECK))
+                    {
+                        Ok(value) => Some(value),
+                        Err(RecvTimeoutError::Timeout) => continue,
+                        Err(RecvTimeoutError::Disconnected) => None,
+                    },
+                }
+            };
+            if self.stop.is_cancelled() {
+                self.source = None;
+                return Some(Err(SearchError::Cancelled));
+            }
+            match item {
+                None => {
+                    self.source = None;
+                    return None;
+                }
+                Some(Err(e)) => {
+                    if matches!(e, SearchError::FilterPanicked | SearchError::WorkerPanicked) {
+                        self.finish();
+                    }
+                    return Some(Err(e));
+                }
+                Some(Ok(entry)) => {
+                    if let Some(seen) = &mut self.seen {
+                        let key = std::path::absolute(entry.path())
+                            .unwrap_or_else(|_| entry.path().to_owned());
+                        if !seen.insert(key) {
+                            continue;
+                        }
+                    }
+                    if let Some(left) = &mut self.remaining {
+                        *left -= 1;
+                        if *left == 0 {
+                            self.finish();
+                        }
+                    }
+                    return Some(Ok(entry));
+                }
+            }
+        }
+    }
+}
+impl std::iter::FusedIterator for Walk {}
