@@ -48,7 +48,7 @@ fn suite(dirs: usize, files: usize) {
         results.sort_unstable();
         assert_eq!(results, expected);
     };
-    let rs = |p: &Path| p.extension().is_some_and(|s| s == "rs");
+    let rs = |p: &Path| p.extension().map_or(false, |s| s == "rs");
     println!("{} files / {} matches", dirs * files, expected.len());
     for n in [1, 0] {
         let q = || Search::in_dir(root).extensions(["rs"]).threads(n);
@@ -97,7 +97,7 @@ fn suite(dirs: usize, files: usize) {
     measure(
         "ignore parallel",
         || {
-            let (tx, rx) = crossbeam_channel::unbounded();
+            let (tx, rx) = flume::unbounded();
             ignore::WalkBuilder::new(root).build_parallel().run(|| {
                 Box::new(|entry| {
                     let e = entry.unwrap();

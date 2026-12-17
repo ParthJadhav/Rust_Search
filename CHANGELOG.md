@@ -1,5 +1,13 @@
 # Release notes
 
+## 2.2.1
+
+- Restored the 2.1 `similarity_sort(&mut Vec<String>, &str)` signature. This lets Rust infer the type of a preceding `.collect()`. If you used the generic 2.2.0 function with a slice or array, call `similarity_sort_slice` instead. For a vector, remove any explicit type argument on the function.
+- Fixed `.ext(".lnk|.exe")` so both suffixes match and both respect the name filter. The shorthand applies when every alternative starts with a dot and contains only letters, digits, underscores or hyphens. For literal lists prefer `.extensions(["lnk", "exe"])`.
+- Restored `UnwindSafe` and `RefUnwindSafe` on `SearchBuilder`. Custom predicate panics still become `SearchError::FilterPanicked` in fallible searches with unwinding enabled. Predicates remain responsible for the consistency of their captured state.
+- Removed the direct dependency on `crossbeam-channel`. Applications can update Rust Search independently of their existing channel version.
+- The library now builds on Rust 1.68 with compatible dependencies. The default and fuzzy features are tested on Rust 1.68.2 with a [locked example](https://github.com/ParthJadhav/Rust_Search/tree/2.2.1/ci/msrv). Recent releases of some dependencies require newer Cargo or Rust. Keep a compatible lockfile and run `cargo build --locked` on older toolchains. For a fresh resolution on an older project, use a current Cargo to select compatible versions before building with the old compiler. The example uses `ignore` 0.4.18, `globset` 0.4.9 and `unicode-segmentation` 1.12.0.
+
 ## 2.2.0
 
 Rust Search now supports lazy traversal, bounded parallel results and optional in-memory fuzzy search. The minimum supported Rust version is 1.88.

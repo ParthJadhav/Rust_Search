@@ -2,7 +2,7 @@ use crate::{
     matcher::{relative, Matcher},
     SearchBuilder, SearchError,
 };
-use crossbeam_channel::{Receiver, RecvTimeoutError, SendTimeoutError};
+use flume::{Receiver, RecvTimeoutError, SendTimeoutError, TrySendError};
 use ignore::{DirEntry, WalkBuilder, WalkState};
 use std::{
     collections::HashSet,
@@ -156,7 +156,7 @@ fn parallel(
     matcher: Matcher,
     stop: CancellationToken,
 ) -> Result<Receiver<Item>, SearchError> {
-    let (tx, rx) = crossbeam_channel::bounded(QUEUE);
+    let (tx, rx) = flume::bounded(QUEUE);
     std::thread::Builder::new()
         .name("rust-search".into())
         .spawn(move || {
@@ -166,10 +166,8 @@ fn parallel(
                 }
                 match tx.try_send(item) {
                     Ok(()) => return WalkState::Continue,
-                    Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
-                        return WalkState::Quit
-                    }
-                    Err(crossbeam_channel::TrySendError::Full(value)) => item = value,
+                    Err(TrySendError::Disconnected(_)) => return WalkState::Quit,
+                    Err(TrySendError::Full(value)) => item = value,
                 }
                 match tx.send_timeout(item, CHECK) {
                     Ok(()) => return WalkState::Continue,
@@ -241,7 +239,7 @@ impl Walk {
         if stop.is_cancelled() {
             return Err(SearchError::Cancelled);
         }
-        if q.depth.is_some_and(|depth| depth < q.min_depth) {
+        if q.depth.map_or(false, |depth| depth < q.min_depth) {
             return Err(SearchError::InvalidOptions("min_depth exceeds depth"));
         }
         if threads > 256 {
@@ -279,13 +277,13 @@ impl Walk {
                         return false;
                     }
                     // Only prune child directories. Matcher handles file globs.
-                    if entry.depth() == 0 || !entry.file_type().is_some_and(|t| t.is_dir()) {
+                    if entry.depth() == 0 || !entry.file_type().map_or(false, |t| t.is_dir()) {
                         return true;
                     }
                     if exclusions.excludes(entry.path(), relative(entry), true) {
                         return false;
                     }
-                    prune.as_ref().is_none_or(|query| {
+                    prune.as_ref().map_or(true, |query| {
                         crate::filter::matches_all(entry, query, now).unwrap_or(false)
                     })
                 });
@@ -362,7 +360,7 @@ impl Iterator for Walk {
                 }
                 Some(Ok(entry)) => {
                     if let Some(seen) = &mut self.seen {
-                        let key = std::path::absolute(entry.path())
+                        let key = crate::utils::absolute(entry.path())
                             .unwrap_or_else(|_| entry.path().to_owned());
                         if !seen.insert(key) {
                             continue;

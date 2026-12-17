@@ -1,6 +1,6 @@
 use super::SearchBuilder;
 use ignore::DirEntry;
-use std::{cmp::Ordering, sync::Arc, time::SystemTime};
+use std::{cmp::Ordering, panic::AssertUnwindSafe, sync::Arc, time::SystemTime};
 
 /// Custom filter fn to expose the dir entry directly.
 ///
@@ -9,7 +9,20 @@ use std::{cmp::Ordering, sync::Arc, time::SystemTime};
 /// function explicitly.
 pub type FilterFn = fn(&DirEntry) -> bool;
 
-type CustomFilter = Arc<dyn Fn(&DirEntry) -> bool + Send + Sync + 'static>;
+#[derive(Clone)]
+pub struct CustomFilter(Arc<dyn Fn(&DirEntry) -> bool + Send + Sync + 'static>);
+
+// Keep the assertion local to the opaque callback. It is only invoked through
+// `apply`, which catches unwinding before control returns to the caller.
+impl std::panic::RefUnwindSafe for CustomFilter {}
+impl std::panic::UnwindSafe for CustomFilter {}
+
+impl CustomFilter {
+    fn apply(&self, entry: &DirEntry) -> Result<bool, crate::SearchError> {
+        std::panic::catch_unwind(AssertUnwindSafe(|| (self.0)(entry)))
+            .map_err(|_| crate::SearchError::FilterPanicked)
+    }
+}
 
 #[derive(Clone)]
 pub enum FilterType {
@@ -24,7 +37,7 @@ impl FilterType {
     where
         F: Fn(&DirEntry) -> bool + Send + Sync + 'static,
     {
-        Self::Custom(Arc::new(f))
+        Self::Custom(CustomFilter(Arc::new(f)))
     }
 }
 
@@ -37,7 +50,7 @@ pub fn matches_all(
     let filters = &query.filters;
     let size = query
         .max_bytes
-        .filter(|_| entry.file_type().is_some_and(|t| t.is_file()));
+        .filter(|_| entry.file_type().map_or(false, |t| t.is_file()));
     let needs_meta = size.is_some()
         || query.recent.is_some()
         || filters.iter().any(|f| !matches!(f, FilterType::Custom(_)));
@@ -49,13 +62,13 @@ pub fn matches_all(
         })
     };
     if let Some(m) = &metadata {
-        if size.is_some_and(|n| m.len() > n) {
+        if size.map_or(false, |n| m.len() > n) {
             return Ok(false);
         }
         if let Some(age) = query.recent {
             if !now
                 .duration_since(timestamp(m.modified())?)
-                .is_ok_and(|elapsed| elapsed <= age)
+                .map_or(false, |elapsed| elapsed <= age)
             {
                 return Ok(false);
             }
@@ -63,10 +76,7 @@ pub fn matches_all(
     }
     for filter in filters {
         let keep = match (filter, metadata.as_ref()) {
-            (FilterType::Custom(f), _) => {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(entry)))
-                    .map_err(|_| crate::SearchError::FilterPanicked)?
-            }
+            (FilterType::Custom(f), _) => f.apply(entry)?,
             (FilterType::Created(order, t), Some(m)) => timestamp(m.created())?.cmp(t) == *order,
             (FilterType::Modified(order, t), Some(m)) => timestamp(m.modified())?.cmp(t) == *order,
             (FilterType::FileSize(order, n), Some(m)) => m.len().cmp(n) == *order,
@@ -138,14 +148,14 @@ pub trait FilterExt {
     /// use rust_search::SearchBuilder;
     ///
     /// let search: Vec<String> = SearchBuilder::default()
-    ///     .custom_filter(|dir| dir.metadata().is_ok_and(|metadata| metadata.is_file()))
+    ///     .custom_filter(|dir| dir.metadata().map_or(false, |metadata| metadata.is_file()))
     ///     .build()
     ///     .collect();
     /// ```
     fn custom_filter(self, f: FilterFn) -> Self;
 }
 
-use FilterType::{Created, Custom, FileSize as FilterFileSize, Modified};
+use FilterType::{Created, FileSize as FilterFileSize, Modified};
 use Ordering::{Equal, Greater, Less};
 impl FilterExt for SearchBuilder {
     fn created_before(self, t: SystemTime) -> Self {
@@ -184,6 +194,6 @@ impl FilterExt for SearchBuilder {
         self.filter(FilterFileSize(Greater, size.into()))
     }
     fn custom_filter(self, f: FilterFn) -> Self {
-        self.filter(Custom(Arc::new(f)))
+        self.filter(FilterType::custom(f))
     }
 }

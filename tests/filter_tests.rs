@@ -105,9 +105,9 @@ fn custom_filter_can_capture_environment() {
         .location(fixtures_path())
         .files()
         .custom_filter(move |dir| {
-            dir.path()
-                .file_name()
-                .is_some_and(|name| name == std::ffi::OsStr::new(expected_file.as_str()))
+            dir.path().file_name().map_or(false, |name| {
+                name == std::ffi::OsStr::new(expected_file.as_str())
+            })
         })
         .build()
         .collect();

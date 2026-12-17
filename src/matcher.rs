@@ -133,14 +133,14 @@ impl Matcher {
         if let Some(re) = &self.extension {
             if !path
                 .extension()
-                .is_some_and(|s| re.is_match(&s.to_string_lossy()))
+                .map_or(false, |s| re.is_match(&s.to_string_lossy()))
             {
                 return Ok(false);
             }
         } else if ext
             && !path
                 .extension()
-                .is_some_and(|s| q.extensions.iter().any(|e| s == e.as_str()))
+                .map_or(false, |s| q.extensions.iter().any(|e| s == e.as_str()))
         {
             return Ok(false);
         }
@@ -152,13 +152,13 @@ impl Matcher {
             } else {
                 path.file_name()
             };
-            let name_matches = candidate.is_some_and(|s| re.is_match(&s.to_string_lossy()));
+            let name_matches = candidate.map_or(false, |s| re.is_match(&s.to_string_lossy()));
             let stem_matches = legacy
                 && q.strict
                 && !ext
                 && path
                     .file_stem()
-                    .is_some_and(|s| re.is_match(&s.to_string_lossy()));
+                    .map_or(false, |s| re.is_match(&s.to_string_lossy()));
             if !(name_matches || stem_matches) {
                 return Ok(false);
             }

@@ -17,7 +17,7 @@ struct Candidate {
 // Use the walker's lexical definition of identity. Canonicalization would
 // also collapse symlink aliases and would fail for paths removed mid-scan.
 fn absolute(path: &Path) -> Result<PathBuf, SearchError> {
-    std::path::absolute(path).map_err(|source| SearchError::Resolve {
+    crate::utils::absolute(path).map_err(|source| SearchError::Resolve {
         path: path.to_owned(),
         source,
     })
@@ -117,11 +117,13 @@ impl SearchBuilder {
 
 impl Snapshot {
     /// Number of searchable paths.
-    pub const fn len(&self) -> usize {
+    #[rustversion::attr(since(1.87), const)]
+    pub fn len(&self) -> usize {
         self.rows.len()
     }
     /// True when the scan yielded no paths.
-    pub const fn is_empty(&self) -> bool {
+    #[rustversion::attr(since(1.87), const)]
+    pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
     }
 
@@ -195,7 +197,7 @@ impl<'a> Session<'a> {
         k: usize,
         token: Option<&CancellationToken>,
     ) -> Result<Vec<&'a Path>, SearchError> {
-        let cancelled = || token.is_some_and(CancellationToken::is_cancelled);
+        let cancelled = || token.map_or(false, CancellationToken::is_cancelled);
         if cancelled() {
             return Err(SearchError::Cancelled);
         }
@@ -234,10 +236,10 @@ impl<'a> Session<'a> {
             };
             matched.push(i);
             let exact =
-                |s: &std::ffi::OsStr| s.to_str().is_some_and(|s| s.eq_ignore_ascii_case(query));
+                |s: &std::ffi::OsStr| s.to_str().map_or(false, |s| s.eq_ignore_ascii_case(query));
             let key = (
-                !row.path.file_name().is_some_and(exact),
-                !row.path.file_stem().is_some_and(exact),
+                !row.path.file_name().map_or(false, exact),
+                !row.path.file_stem().map_or(false, exact),
                 Reverse(score),
                 row.text.len(),
                 i,

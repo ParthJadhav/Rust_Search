@@ -11,7 +11,7 @@ Find files by name, path or metadata in a Rust application. Stop at the first ma
 cargo add rust_search
 ```
 
-The examples here use **2.2** and Rust 1.88 or later. Check the version Cargo selected. For 2.1, use the [2.1 API](https://docs.rs/rust_search/2.1.0/rust_search/). To try the source before a registry release, use a local checkout with `cargo add rust_search --path ../Rust_Search`.
+Rust Search **2.2.1** supports Rust 1.68 with compatible dependency versions. For older toolchains, see the [tested lockfile](https://github.com/ParthJadhav/Rust_Search/blob/2.2.1/ci/msrv/Cargo.lock) and [upgrade notes](https://github.com/ParthJadhav/Rust_Search/blob/2.2.1/CHANGELOG.md).
 
 ## Find route files
 
@@ -47,6 +47,10 @@ for entry in routes.walk()? {
 | A custom result predicate | `.custom_filter(\|entry\| entry.depth() > 1)` |
 
 Name methods replace the previous name filter. Extension methods replace the previous extension list. Repeated include globs are alternatives. Exclusions win. Other filters combine with AND.
+
+### Sorting existing results
+
+Use `similarity_sort(&mut paths, query)` for a `Vec<String>` and `similarity_sort_paths` for native paths. If you passed a slice, array or explicit generic argument to `similarity_sort` in 2.2.0, change the function name to `similarity_sort_slice` in 2.2.1.
 
 ## Search as someone types
 

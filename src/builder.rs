@@ -181,12 +181,24 @@ impl SearchBuilder {
         self
     }
 
-    /// Legacy extension expression without the leading dot. Supports `(js|ts)`
-    /// and `*` (any extension or none). Use [`Self::extensions`] for literal values.
+    /// Legacy extension expression. Supports `(js|ts)`, dotted lists like
+    /// `.lnk|.exe`, and `*` (any extension or none). Use [`Self::extensions`]
+    /// for literal values.
     pub fn ext(mut self, ext: impl Into<String>) -> Self {
         self.extensions.clear();
         let ext = ext.into();
-        self.legacy_ext = (ext != "*").then(|| strip_dot(ext));
+        // Only strip a dot from each arm of a plain dotted list. A dot in
+        // an arbitrary regex (including an escaped pipe) keeps its meaning.
+        let dotted_list = ext.contains('|')
+            && ext.split('|').all(|arm| {
+                matches!(arm.strip_prefix('.'), Some(s) if !s.is_empty()
+                && s.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-')))
+            });
+        self.legacy_ext = match ext.as_str() {
+            "*" => None,
+            _ if dotted_list => Some(ext[1..].replace("|.", "|")),
+            _ => Some(strip_dot(ext)),
+        };
         self
     }
 

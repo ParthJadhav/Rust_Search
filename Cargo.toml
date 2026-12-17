@@ -1,9 +1,9 @@
 [package]
 name = "rust_search"
-version = "2.2.0"
+version = "2.2.1"
 description = "Search files and directories by name, glob, regex and metadata, with Git ignore rules and optional fuzzy ranking"
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.68"
 authors = ["Parth Jadhav <jadhavparth99@gmail.com>"]
 license = "MIT"
 readme = "README.md"
@@ -21,12 +21,13 @@ default = []
 fuzzy = ["dep:nucleo-matcher"]
 
 [dependencies]
-ignore = "0.4.35"
-globset = "0.4.18"
+ignore = "0.4.18"
+globset = "0.4.9"
 regex = "1"
 thiserror = "2"
 strsim = "0.11"
-crossbeam-channel = "0.5.15"
+rustversion = "1"
+flume = { version = "0.11.1", default-features = false }
 nucleo-matcher = { version = "0.3.1", optional = true }
 
 [dev-dependencies]
