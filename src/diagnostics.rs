@@ -1,8 +1,4 @@
-use crate::{
-    matcher::{Exclusions, Matcher},
-    search::walker,
-    SearchBuilder, SearchError,
-};
+use crate::{matcher::Matcher, search::walker, SearchBuilder, SearchError};
 use std::path::{Component, Path, PathBuf};
 
 /// Why a particular path is or is not eligible for a search.
@@ -45,7 +41,6 @@ impl SearchBuilder {
         }
         let mut q = self.clone();
         q.extra.clear();
-        let rules = Exclusions::new(&q)?;
         let matcher = Matcher::new(&q)?;
         let depth = relative.components().count();
         if depth < q.min_depth || q.depth.is_some_and(|max| depth > max) {
@@ -69,7 +64,7 @@ impl SearchBuilder {
             if part != relative && metadata.is_symlink() {
                 return Ok(Explanation::Symlink(part));
             }
-            if rules.excludes(&path, &part, metadata.is_dir()) {
+            if matcher.exclusions.excludes(&path, &part, metadata.is_dir()) {
                 return Ok(Explanation::Excluded(part));
             }
             let (hit, error) = ignores.matched_with_errors(&part, metadata.is_dir());

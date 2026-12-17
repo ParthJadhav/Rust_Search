@@ -1,5 +1,5 @@
 use crate::{
-    matcher::{relative, Exclusions, Matcher},
+    matcher::{relative, Matcher},
     SearchBuilder, SearchError,
 };
 use crossbeam_channel::{Receiver, RecvTimeoutError, SendTimeoutError};
@@ -266,29 +266,28 @@ impl Walk {
         } else {
             None
         };
-        let exclusions = Exclusions::new(q)?;
         let source = if q.limit == Some(0) {
             None
         } else {
             let mut builder = walker(q);
             if prune.is_some() || !q.excludes.is_empty() || !q.excluded_dirs.is_empty() {
+                let exclusions = Arc::clone(&matcher.exclusions);
                 let cancel = stop.clone();
                 let now = matcher.now;
                 builder.filter_entry(move |entry| {
                     if cancel.is_cancelled() {
                         return false;
                     }
-                    if entry.depth() == 0 {
+                    // Only prune child directories. Matcher handles file globs.
+                    if entry.depth() == 0 || !entry.file_type().is_some_and(|t| t.is_dir()) {
                         return true;
                     }
-                    let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
-                    if exclusions.excludes(entry.path(), relative(entry), is_dir) {
+                    if exclusions.excludes(entry.path(), relative(entry), true) {
                         return false;
                     }
-                    !is_dir
-                        || prune.as_ref().is_none_or(|query| {
-                            crate::filter::matches_all(entry, query, now).unwrap_or(false)
-                        })
+                    prune.as_ref().is_none_or(|query| {
+                        crate::filter::matches_all(entry, query, now).unwrap_or(false)
+                    })
                 });
             }
             if threads == 1 {

@@ -207,7 +207,9 @@ impl SearchBuilder {
         self
     }
 
-    /// Exclude a root-relative glob, pruning matched directories. Exclusions win over includes.
+    /// Exclude a root-relative glob, pruning matched child directories.
+    /// Explicit file roots match by filename. Directory roots are still traversed.
+    /// Exclusions win over includes.
     pub fn exclude_glob(mut self, pattern: impl Into<String>) -> Self {
         self.excludes.push(pattern.into());
         self

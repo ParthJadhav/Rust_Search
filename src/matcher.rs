@@ -2,7 +2,7 @@ use crate::{builder::Name, filter, SearchBuilder, SearchError, SearchTarget};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use ignore::DirEntry;
 use regex::{Regex, RegexBuilder};
-use std::{path::Path, time::SystemTime};
+use std::{path::Path, sync::Arc, time::SystemTime};
 
 /// Strip exactly the components below the root that produced this entry.
 /// Choosing a root by prefix is ambiguous when roots overlap.
@@ -58,6 +58,7 @@ pub struct Matcher {
     name: Option<Regex>,
     extension: Option<Regex>,
     includes: GlobSet,
+    pub(crate) exclusions: Arc<Exclusions>,
     pub(crate) now: SystemTime,
     pub(crate) pruned_directories: bool,
 }
@@ -93,6 +94,7 @@ impl Matcher {
             name,
             extension,
             includes: globs(&q.includes, q.insensitive)?,
+            exclusions: Arc::new(Exclusions::new(q)?),
             now: SystemTime::now(),
             pruned_directories: false,
         })
@@ -119,6 +121,14 @@ impl Matcher {
             _ => {}
         }
         let path = entry.path();
+        // The walker can bypass filter_entry for explicit roots. Check every
+        // file here so a supplied filename obeys the same rules as a child.
+        if !kind.is_dir()
+            && !q.excludes.is_empty()
+            && self.exclusions.excludes(path, relative(entry), false)
+        {
+            return Ok(false);
+        }
         let ext = self.extension.is_some() || !q.extensions.is_empty();
         if let Some(re) = &self.extension {
             if !path
@@ -168,7 +178,7 @@ pub struct Exclusions {
     patterns: GlobSet,
 }
 impl Exclusions {
-    pub(crate) fn new(q: &SearchBuilder) -> Result<Self, SearchError> {
+    fn new(q: &SearchBuilder) -> Result<Self, SearchError> {
         Ok(Self {
             dirs: q.excluded_dirs.clone(),
             patterns: globs(&q.excludes, q.insensitive)?,

@@ -470,3 +470,46 @@ fn snapshot_uses_first_containing_root_for_mixed_path_spellings() {
         );
     }
 }
+
+#[test]
+fn exclusion_globs_apply_to_explicit_file_roots() {
+    let dir = tree(&["secret.txt", "also.TXT", "visible.rs", "folder.txt/keep.rs"]);
+    let root = dir.path();
+    let secret = root.join("secret.txt");
+
+    assert!(Search::in_dir(&secret)
+        .exclude_glob("*.txt")
+        .sorted_paths()
+        .unwrap()
+        .is_empty());
+
+    for threads in [1, 2] {
+        let query = Search::in_dir(&secret)
+            .also_in(root.join("also.TXT"))
+            .also_in(root.join("visible.rs"))
+            .glob("*")
+            .exclude_glob("*.txt")
+            .ignore_case()
+            .threads(threads);
+        let visible = root.join("visible.rs");
+        assert_eq!(
+            query.sorted_paths().unwrap(),
+            std::slice::from_ref(&visible)
+        );
+        assert_eq!(
+            query.clone().limit(1).build_paths().next(),
+            Some(visible.clone())
+        );
+        #[cfg(feature = "fuzzy")]
+        assert_eq!(query.snapshot().unwrap().top_k("", 5), [visible.as_path()]);
+
+        // Naming a directory as a root still searches its children.
+        let folder = Search::in_dir(root.join("folder.txt"))
+            .exclude_glob("*.txt")
+            .threads(threads);
+        assert_eq!(
+            folder.sorted_paths().unwrap(),
+            [root.join("folder.txt/keep.rs")]
+        );
+    }
+}

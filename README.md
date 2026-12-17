@@ -72,7 +72,7 @@ Use `limit(5)` for **any five** paths. Use `top_k(query, 5)` for the **best five
 
 ## Why is a file missing?
 
-By default, searches skip hidden entries and use the [ignore](https://docs.rs/ignore/) walker's repository rules. A directory root is searched even when explicitly named with a hidden path. A file root is eligible at depth zero. Root symlinks may be followed by the walker. Below the root, symlink traversal is off unless enabled.
+By default, searches skip hidden entries and use the [ignore](https://docs.rs/ignore/) walker's repository rules. A directory root is searched even when explicitly named with a hidden path. A file root is eligible at depth zero. Include and exclude globs match its filename. Directory exclusions prune child directories and leave explicitly supplied directory roots traversable. Root symlinks may be followed by the walker. Below the root, symlink traversal is off unless enabled.
 
 ```rust
 use rust_search::Search;
