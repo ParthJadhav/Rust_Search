@@ -1,0 +1,180 @@
+use crate::{builder::Name, filter, SearchBuilder, SearchError, SearchTarget};
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use ignore::DirEntry;
+use regex::{Regex, RegexBuilder};
+use std::{path::Path, time::SystemTime};
+
+/// Strip exactly the components below the root that produced this entry.
+/// Choosing a root by prefix is ambiguous when roots overlap.
+pub fn relative(entry: &DirEntry) -> &Path {
+    let path = entry.path();
+    if entry.depth() == 0 {
+        return path.file_name().map_or(path, Path::new);
+    }
+    let mut parts = path.components();
+    for _ in 0..parts.clone().count().saturating_sub(entry.depth()) {
+        parts.next();
+    }
+    parts.as_path()
+}
+
+fn globs(patterns: &[String], insensitive: bool) -> Result<GlobSet, SearchError> {
+    let mut set = GlobSetBuilder::new();
+    for pattern in patterns {
+        set.add(
+            GlobBuilder::new(pattern)
+                .literal_separator(true)
+                .case_insensitive(insensitive)
+                .build()?,
+        );
+    }
+    Ok(set.build()?)
+}
+
+fn expression(
+    text: &str,
+    insensitive: bool,
+    exact: bool,
+    legacy: bool,
+) -> Result<Regex, SearchError> {
+    let compile = |s: &str| {
+        let pattern = if exact {
+            format!(r"\A(?:{s})\z")
+        } else {
+            s.to_owned()
+        };
+        RegexBuilder::new(&pattern)
+            .case_insensitive(insensitive)
+            .build()
+    };
+    match compile(text) {
+        Err(regex::Error::Syntax(_)) if legacy => Ok(compile(&regex::escape(text))?),
+        other => Ok(other?),
+    }
+}
+
+pub struct Matcher {
+    query: SearchBuilder,
+    name: Option<Regex>,
+    extension: Option<Regex>,
+    includes: GlobSet,
+    now: SystemTime,
+}
+
+impl Matcher {
+    pub(crate) fn new(q: &SearchBuilder) -> Result<Self, SearchError> {
+        let name = match &q.name {
+            None => None,
+            Some(Name::Literal(s)) => Some(expression(
+                &regex::escape(s),
+                q.insensitive,
+                q.strict,
+                false,
+            )?),
+            Some(Name::Legacy(s)) => Some(expression(s, q.insensitive, q.strict, true)?),
+            Some(Name::Regex(s)) => Some(expression(s, q.insensitive, false, false)?),
+        };
+        let extension = if let Some(s) = &q.legacy_ext {
+            Some(expression(s, q.insensitive, true, true)?)
+        } else if q.insensitive && !q.extensions.is_empty() {
+            let pattern = q
+                .extensions
+                .iter()
+                .map(|s| regex::escape(s))
+                .collect::<Vec<_>>()
+                .join("|");
+            Some(expression(&pattern, true, true, false)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            query: q.clone(),
+            name,
+            extension,
+            includes: globs(&q.includes, q.insensitive)?,
+            now: SystemTime::now(),
+        })
+    }
+
+    pub(crate) fn matches(&self, entry: &DirEntry) -> Result<bool, SearchError> {
+        let q = &self.query;
+        let Some(kind) = entry.file_type() else {
+            return Ok(false);
+        };
+        if entry.depth() < q.min_depth
+            || (kind.is_dir() && entry.depth() == 0 && q.target.is_some())
+        {
+            return Ok(false);
+        }
+        match q.target {
+            Some(SearchTarget::Files) if !kind.is_file() => return Ok(false),
+            Some(SearchTarget::Directories) if !kind.is_dir() => return Ok(false),
+            Some(SearchTarget::FilesAndDirectories)
+                if !(kind.is_file() || kind.is_dir() || kind.is_symlink()) =>
+            {
+                return Ok(false)
+            }
+            _ => {}
+        }
+        let path = entry.path();
+        let ext = self.extension.is_some() || !q.extensions.is_empty();
+        if let Some(re) = &self.extension {
+            if !path
+                .extension()
+                .is_some_and(|s| re.is_match(&s.to_string_lossy()))
+            {
+                return Ok(false);
+            }
+        } else if ext
+            && !path
+                .extension()
+                .is_some_and(|s| q.extensions.iter().any(|e| s == e.as_str()))
+        {
+            return Ok(false);
+        }
+        if let Some(re) = &self.name {
+            let legacy = matches!(q.name, Some(Name::Legacy(_)));
+            let stem = ext && (legacy || (q.strict && matches!(q.name, Some(Name::Literal(_)))));
+            let candidate = if stem {
+                path.file_stem()
+            } else {
+                path.file_name()
+            };
+            let name_matches = candidate.is_some_and(|s| re.is_match(&s.to_string_lossy()));
+            let stem_matches = legacy
+                && q.strict
+                && !ext
+                && path
+                    .file_stem()
+                    .is_some_and(|s| re.is_match(&s.to_string_lossy()));
+            if !(name_matches || stem_matches) {
+                return Ok(false);
+            }
+        }
+        if !self.includes.is_empty() && !self.includes.is_match(relative(entry)) {
+            return Ok(false);
+        }
+        filter::matches_all(entry, q, self.now)
+    }
+}
+
+pub struct Exclusions {
+    dirs: Vec<std::path::PathBuf>,
+    patterns: GlobSet,
+}
+impl Exclusions {
+    pub(crate) fn new(q: &SearchBuilder) -> Result<Self, SearchError> {
+        Ok(Self {
+            dirs: q.excluded_dirs.clone(),
+            patterns: globs(&q.excludes, q.insensitive)?,
+        })
+    }
+    pub(crate) fn excludes(&self, path: &Path, relative: &Path, is_dir: bool) -> bool {
+        (is_dir
+            && self
+                .dirs
+                .iter()
+                .any(|d| !d.as_os_str().is_empty() && path.ends_with(d)))
+            || (!self.patterns.is_empty() && self.patterns.is_match(relative))
+    }
+}

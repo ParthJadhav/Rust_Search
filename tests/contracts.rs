@@ -1,0 +1,395 @@
+use rust_search::{similarity_sort, Explanation, Search, SearchBuilder, SearchError};
+use std::{
+    fs,
+    path::Path,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Arc,
+    },
+    time::Duration,
+};
+use tempfile::{tempdir, TempDir};
+
+fn tree(names: &[&str]) -> TempDir {
+    let dir = tempdir().unwrap();
+    for name in names {
+        let p = dir.path().join(name);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, "hello").unwrap();
+    }
+    dir
+}
+
+fn paths(q: &SearchBuilder, root: &Path) -> Vec<String> {
+    let results = |n| {
+        q.clone()
+            .threads(n)
+            .sorted_paths()
+            .unwrap()
+            .into_iter()
+            .map(|p| {
+                p.strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect::<Vec<_>>()
+    };
+    let serial = results(1);
+    assert_eq!(serial, results(3));
+    serial
+}
+
+#[test]
+fn compatibility_routes_and_mac_bundles() {
+    let d = tree(&[
+        "route.js",
+        "route.ts",
+        "myroute.ts",
+        "route.txt",
+        "Some.app/Contents/Info.plist",
+        "other.RS",
+    ]);
+    let root = d.path();
+    let legacy = SearchBuilder::default().location(root);
+    assert_eq!(
+        paths(
+            &legacy.clone().search_input("route").ext("(js|ts)").strict(),
+            root
+        ),
+        ["route.js", "route.ts"]
+    );
+    assert_eq!(
+        paths(&legacy.clone().ext("rs").ignore_case(), root),
+        ["other.RS"]
+    );
+    assert_eq!(paths(&legacy.ext(".app").ignore_case(), root), ["Some.app"]);
+    assert_eq!(
+        paths(
+            &Search::in_dir(root).directories().extensions(["app"]),
+            root
+        ),
+        ["Some.app"]
+    );
+}
+
+#[test]
+fn similarity_matches_reference_for_all_orders() {
+    let words = ["zzz", "foo", "food", "abc", "bar"];
+    fn verify(items: &mut [String], start: usize) {
+        if start == items.len() {
+            let mut actual = items.to_owned();
+            similarity_sort(&mut actual, "foo");
+            let mut expected = items.to_owned();
+            expected.sort_by(|a, b| {
+                strsim::jaro_winkler(b, "foo").total_cmp(&strsim::jaro_winkler(a, "foo"))
+            });
+            assert_eq!(actual, expected);
+        } else {
+            for i in start..items.len() {
+                items.swap(start, i);
+                verify(items, start + 1);
+                items.swap(start, i);
+            }
+        }
+    }
+    verify(&mut words.map(str::to_owned), 0);
+}
+
+#[test]
+fn literals_patterns_and_failures() {
+    let d = tree(&[
+        "[draft].rs",
+        "draft.rs",
+        "foo.rs",
+        "myfoo.rs",
+        "file[1].txt",
+        "name.[",
+        "foo",
+        "a.b.rs",
+    ]);
+    let root = d.path();
+    let q = Search::in_dir(root);
+    assert_eq!(
+        paths(&q.clone().name_contains("file[1]"), root),
+        ["file[1].txt"]
+    );
+    assert_eq!(paths(&q.clone().name_exact("foo"), root), ["foo"]);
+    assert_eq!(
+        paths(&q.clone().name_exact("foo").extensions([".rs"]), root),
+        ["foo.rs"]
+    );
+    assert_eq!(
+        paths(&q.clone().name_regex(r"^a\.b\.rs$"), root),
+        ["a.b.rs"]
+    );
+    assert_eq!(paths(&q.clone().extensions(["["]), root), ["name.["]);
+    assert!(matches!(
+        q.clone().name_regex("[").walk(),
+        Err(SearchError::Regex(_))
+    ));
+    assert!(matches!(
+        q.clone().glob("[").walk(),
+        Err(SearchError::Glob(_))
+    ));
+    assert!(matches!(
+        q.clone().min_depth(3).depth(1).walk(),
+        Err(SearchError::InvalidOptions(_))
+    ));
+    assert_eq!(q.clone().name_regex("[").build_results().count(), 1);
+    assert!(q.name_regex("[").build().next().is_none());
+}
+
+#[test]
+fn glob_relative_to_each_root_and_overlapping_paths() {
+    let d = tree(&[
+        "source/one.rs",
+        "source/tests/two.rs",
+        "docs/readme.md",
+        "gen/test.rs",
+        "ignore.rs",
+    ]);
+    let root = d.path();
+    let q = Search::in_dir(root)
+        .also_in(root.join("source"))
+        .glob("source/*.rs")
+        .glob("tests/**")
+        .glob("docs/*.md");
+    assert_eq!(
+        paths(&q.clone(), root),
+        ["docs/readme.md", "source/one.rs", "source/tests/two.rs"]
+    );
+    assert_eq!(
+        paths(&q.exclude_glob("**/tests"), root),
+        ["docs/readme.md", "source/one.rs"]
+    );
+    let q = Search::in_dir(root)
+        .also_in(root)
+        .also_in(root.join("source"))
+        .extensions(["rs"])
+        .limit(4);
+    assert_eq!(
+        paths(&q, root),
+        [
+            "gen/test.rs",
+            "ignore.rs",
+            "source/one.rs",
+            "source/tests/two.rs"
+        ]
+    );
+}
+
+#[test]
+fn why_is_a_file_missing() {
+    let d = tree(&[
+        ".git/HEAD",
+        ".private",
+        "out/x.rs",
+        "generated/a.rs",
+        "lib.rs",
+        "a.txt",
+        "sub/x.rs",
+    ]);
+    let root = d.path();
+    fs::write(root.join(".gitignore"), "out/\n").unwrap();
+    fs::write(root.join(".ignore"), "sub/\n").unwrap();
+    let q = Search::in_dir(root)
+        .exclude_dir("generated")
+        .extensions(["rs"]);
+    assert_eq!(q.explain("lib.rs").unwrap(), Explanation::Match);
+    assert_eq!(q.explain("a.txt").unwrap(), Explanation::Filtered);
+    assert_eq!(
+        q.explain("out/x.rs").unwrap(),
+        Explanation::Ignored("out".into())
+    );
+    assert_eq!(
+        q.explain("generated/a.rs").unwrap(),
+        Explanation::Excluded("generated".into())
+    );
+    assert_eq!(
+        q.explain(".private").unwrap(),
+        Explanation::Ignored(".private".into())
+    );
+    assert!(q.explain("../x").is_err());
+    assert!(q.explain("missing").is_err());
+    assert_eq!(paths(&q.clone(), root), ["lib.rs"]);
+    assert_eq!(
+        paths(&q.clone().git_ignore(false), root),
+        ["lib.rs", "out/x.rs"]
+    );
+    assert_eq!(
+        paths(&q.standard_filters(false), root),
+        ["lib.rs", "out/x.rs", "sub/x.rs"]
+    );
+}
+
+#[test]
+fn lazy_limit_and_error_accounting() {
+    let d = tree(&["one", "two", "three"]);
+    let count = Arc::new(AtomicUsize::new(0));
+    let n = count.clone();
+    let q = Search::in_dir(d.path()).custom_filter(move |_| {
+        n.fetch_add(1, Ordering::SeqCst);
+        true
+    });
+    let mut iter = q.clone().limit(1).walk().unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    assert!(iter.next().unwrap().is_ok());
+    assert!(iter.next().is_none());
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert_eq!(q.clone().limit(0).build().count(), 0);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    let mut it = Search::in_dir(d.path().join("missing"))
+        .also_in(d.path())
+        .limit(1)
+        .walk()
+        .unwrap();
+    assert!(it.next().unwrap().is_err());
+    assert!(it.next().unwrap().is_ok());
+    assert!(it.next().is_none());
+    let mut it = q.threads(2).walk().unwrap();
+    it.cancellation_token().cancel();
+    assert!(matches!(it.next(), Some(Err(SearchError::Cancelled))));
+    assert!(it.next().is_none());
+}
+
+#[test]
+fn dropping_parallel_no_match_stops_visits() {
+    let d = tempdir().unwrap();
+    for i in 0..1000 {
+        fs::write(d.path().join(i.to_string()), "x").unwrap();
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let n = calls.clone();
+    let (tx, rx) = mpsc::channel();
+    let (release, wait) = crossbeam_channel::bounded::<()>(0);
+    let walk = Search::in_dir(d.path())
+        .threads(2)
+        .custom_filter(move |_| {
+            n.fetch_add(1, Ordering::SeqCst);
+            tx.send(()).unwrap();
+            let _ = wait.recv_timeout(Duration::from_secs(5));
+            false
+        })
+        .walk()
+        .unwrap();
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    drop(walk);
+    drop(release);
+    while let Ok(()) = rx.recv_timeout(Duration::from_secs(5)) {}
+    assert!(matches!(
+        rx.try_recv(),
+        Err(mpsc::TryRecvError::Disconnected)
+    ));
+    assert!(calls.load(Ordering::SeqCst) <= 2);
+}
+
+#[test]
+fn recent_size_and_file_root() {
+    let d = tree(&["a", "nested/b"]);
+    let q = Search::in_dir(d.path())
+        .modified_within(Duration::from_secs(60))
+        .max_file_size(5_u64);
+    assert_eq!(paths(&q, d.path()), ["a", "nested/b"]);
+    assert_eq!(paths(&Search::in_dir(d.path().join("a")), d.path()), ["a"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_cycle_is_visible() {
+    let d = tree(&["dir/foo"]);
+    std::os::unix::fs::symlink(d.path(), d.path().join("dir/loop")).unwrap();
+    for threads in [1, 2] {
+        let q = Search::in_dir(d.path()).threads(threads);
+        assert_eq!(q.sorted_paths().unwrap().len(), 1);
+        assert!(q.follow_links(true).walk().unwrap().any(|e| e.is_err()));
+    }
+}
+
+#[cfg(feature = "fuzzy")]
+#[test]
+fn snapshot_rank_edit_cancel_refresh() {
+    use rust_search::CancellationToken;
+    let d = tree(&[
+        "other/foo.rs",
+        "foo.rs",
+        "food.rs",
+        "src/user_controller.rs",
+        "components/users/route.ts",
+        "ui/route.ts",
+        "café.txt",
+        "readme.md",
+    ]);
+    let q = Search::in_dir(d.path()).threads(2);
+    assert!(q.clone().limit(2).snapshot().is_err());
+    let mut index = q.snapshot().unwrap();
+    assert_eq!(index.len(), 8);
+    assert!(index.top_k("foo", 1)[0].ends_with("foo.rs"));
+    assert!(index.top_k("usrctl", 1)[0].ends_with("user_controller.rs"));
+    assert!(index.top_k("users/route", 1)[0].ends_with("users/route.ts"));
+    assert_eq!(index.top_k("café", 5).len(), 1);
+    let mut session = index.session();
+    for text in [
+        "", "u", "us", "use", "user", "users", "us", "x", "fo", "foo", "f", "FO", "food", "café",
+        "!",
+    ] {
+        assert_eq!(session.top_k(text, 2), index.top_k(text, 2));
+    }
+    let token = CancellationToken::default();
+    token.cancel();
+    assert!(matches!(
+        session.top_k_cancellable("foo", 3, &token),
+        Err(SearchError::Cancelled)
+    ));
+    fs::write(d.path().join("new.rs"), "").unwrap();
+    assert!(index.top_k("new", 1).is_empty());
+    index.refresh().unwrap();
+    assert_eq!(index.len(), 9);
+    drop(d);
+    assert!(index.refresh().is_err());
+    assert_eq!(index.len(), 9);
+}
+
+#[test]
+fn legacy_signature_and_pattern_operators() {
+    let sort: fn(&mut Vec<String>, &str) = similarity_sort;
+    let mut names = vec!["foo".to_owned(), "bar".to_owned()];
+    sort(&mut names, "bar");
+    assert_eq!(names[0], "bar");
+    let dir = tree(&["a.x", "b.y", "README", "a.rs"]);
+    let q = Search::in_dir(dir.path());
+    assert_eq!(paths(&q.clone().ext("?"), dir.path()), Vec::<String>::new());
+    assert!(paths(&q.clone().extensions(["*"]), dir.path()).is_empty());
+    assert_eq!(paths(&q.ext("*"), dir.path()).len(), 4);
+}
+
+#[test]
+fn stalled_consumers_do_not_queue_the_whole_tree() {
+    let dir = tempdir().unwrap();
+    for i in 0..600 {
+        fs::write(dir.path().join(i.to_string()), "").unwrap();
+    }
+    let (tx, rx) = mpsc::channel();
+    let walk = Search::in_dir(dir.path())
+        .threads(2)
+        .custom_filter(move |_| {
+            tx.send(()).unwrap();
+            true
+        })
+        .walk()
+        .unwrap();
+    for _ in 0..257 {
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    // At most two producers can be blocked in addition to the 256 queued hits.
+    let mut count = 257;
+    while rx.recv_timeout(Duration::from_millis(50)).is_ok() {
+        count += 1;
+    }
+    assert!(count <= 258);
+    drop(walk);
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_secs(5)),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    ));
+}

@@ -1,45 +1,21 @@
-# Changelog
+# Release notes
 
-## Unreleased
+## 2.2.0
 
-### Added
+Rust Search now supports lazy traversal, bounded parallel results and optional in-memory fuzzy search. The minimum supported Rust version is 1.88.
 
-- Streaming, lossless `PathBuf` results through `build_paths()`.
-- Error-aware traversal through `build_results()` and `SearchError`.
-- Multiple-extension searches with `extensions()`.
-- File, directory, and combined result targeting.
-- Minimum depth, symlink following, filesystem-boundary, thread-count, and
-  early maximum-file-size controls.
-- `similarity_sort_paths()` for `PathBuf` collections.
-- Reproducible controlled and cross-tool benchmark suites.
+### New
 
-### Changed
+- Start with `Search::in_dir(root)` for regular files. Select directories or mixed entries explicitly. Search additional roots with `also_in`.
+- Match literal filenames, regular expressions, multiple literal extensions and root-relative include and exclude globs.
+- Control hidden files, Git and standard ignore rules, directory pruning, depth, symlink following, filesystem boundaries, metadata and thread count. Diagnose exclusions with `explain`.
+- Use `walk` for fallible native entries, `sorted_paths` for ordered output and `build_results` or `build_paths` for native paths. Drop the iterator or signal cancellation to stop a parallel walk.
+- Enable `fuzzy` for ranked snapshots, incremental query sessions, cancellable ranking and explicit refresh.
 
-- Search construction now returns immediately and traverses in the background.
-- Result delivery uses a bounded, burst-tolerant channel, so slow consumers do
-  not cause memory usage to scale with every match.
-- Default searches consistently return files and symbolic links, not a mixture
-  that sometimes included directories.
-- Search inputs are treated as literal text. Regex punctuation no longer has
-  implicit or panic-prone behavior.
-- Similarity scoring uses `strsim` 0.11.
-- Home-directory discovery uses `dirs` 6 and the duplicate development
-  dependency was removed.
-- The verified minimum supported Rust version is now declared as 1.88.
+### Upgrading from 2.1
 
-### Fixed
-
-- Strict matching without an explicit extension now works as documented.
-- Case-insensitive extension matching now includes differently cased suffixes.
-- Concurrent result limits now reserve exactly the configured number of slots.
-- A zero result limit avoids starting filesystem traversal.
-- Custom-filter panics, worker panics, and filesystem errors can be observed through
-  `build_results()`.
-- Multiple built-in metadata filters share one metadata lookup per entry.
-
-### Performance
-
-- A 15-run, output-equivalent A/B benchmark on 100,000 files measured the new
-  string API at 57.1 ms versus 78.1 ms for commit `260286c` (1.37× faster).
-- A controlled 10,000-item similarity sort measured 0.912 ms after the
-  `strsim` upgrade.
+- Existing string iterators retain mixed entry types. A call to `build` may return while work is still in progress. Consume the iterator before relying on filter side effects. Errors are skipped by `build` and `build_paths`.
+- Existing name and extension expressions support regex syntax. Invalid syntax falls back to a literal. Strict mode checks the entire name or stem. Use `name_contains`, `name_exact` and `extensions` for literal user input. Use `name_regex` and `walk` to reject malformed patterns.
+- Unfiltered searches can now return names with only punctuation. Overlapping roots suppress repeated matching paths. Limits count successful unique matches.
+- Filters now select results independently of directory traversal. If a custom filter was used to prune directories in 2.1, migrate to `exclude_dir`, `exclude_dirs` or `exclude_glob` before upgrading. A filter rejecting a parent no longer prevents visiting descendants.
+- Similarity sorting computes each score once and preserves ties. `similarity_sort_paths` accepts native paths.

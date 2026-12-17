@@ -1,572 +1,348 @@
+use crate::{
+    filter::FilterType, utils::replace_tilde_with_home_dir, Search, SearchError, SearchPaths,
+    SearchResults, Walk,
+};
+use ignore::DirEntry;
 use std::{
-    panic::{RefUnwindSafe, UnwindSafe},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
-use crate::filter::FilterType;
-use crate::{utils::replace_tilde_with_home_dir, Search, SearchPaths, SearchResults};
-use ignore::DirEntry;
-
-/// The kinds of filesystem entries returned by a search.
+/// Which entries are eligible. Explicit directory searches omit the directory roots.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum SearchTarget {
-    /// Return files and symbolic links, but not directories.
+    /// Regular files. Links are classified by target only when following links.
     #[default]
     Files,
-    /// Return directories below the configured search roots.
+    /// Directories, including macOS application bundles.
     Directories,
-    /// Return both files and directories below the configured search roots.
+    /// Regular files, directories and symbolic links.
     FilesAndDirectories,
 }
 
-/// Search behavior toggles collected away from the public builder fields.
-#[derive(Clone, Copy)]
-pub struct SearchOptions {
-    matching: MatchMode,
-    case_matching: CaseMatching,
-    hidden: Hidden,
-    git_ignore: GitIgnore,
-    target: SearchTarget,
-    follow_links: bool,
-    same_file_system: bool,
-    threads: Option<usize>,
+#[derive(Clone)]
+pub enum Name {
+    Legacy(String),
+    Literal(String),
+    Regex(String),
 }
 
-#[derive(Clone, Copy)]
-enum MatchMode {
-    Contains,
-    Strict,
-}
-
-#[derive(Clone, Copy)]
-enum CaseMatching {
-    CaseSensitive,
-    IgnoreCase,
-}
-
-#[derive(Clone, Copy)]
-enum Hidden {
-    Exclude,
-    Include,
-}
-
-#[derive(Clone, Copy)]
-enum GitIgnore {
-    Respect,
-    Ignore,
-}
-
-impl SearchOptions {
-    pub const fn strict(self) -> bool {
-        matches!(self.matching, MatchMode::Strict)
-    }
-
-    pub const fn ignore_case(self) -> bool {
-        matches!(self.case_matching, CaseMatching::IgnoreCase)
-    }
-
-    pub const fn include_hidden(self) -> bool {
-        matches!(self.hidden, Hidden::Include)
-    }
-
-    pub const fn respect_git_ignore(self) -> bool {
-        matches!(self.git_ignore, GitIgnore::Respect)
-    }
-
-    pub const fn target(self) -> SearchTarget {
-        self.target
-    }
-
-    pub const fn follow_links(self) -> bool {
-        self.follow_links
-    }
-
-    pub const fn same_file_system(self) -> bool {
-        self.same_file_system
-    }
-
-    pub const fn threads(self) -> Option<usize> {
-        self.threads
-    }
-}
-
-/// Internal search configuration assembled by [`SearchBuilder`].
-pub struct SearchConfig {
-    pub search_location: PathBuf,
-    pub more_locations: Option<Vec<PathBuf>>,
-    pub search_input: Option<String>,
-    pub file_extensions: Vec<String>,
-    pub min_depth: Option<usize>,
-    pub depth: Option<usize>,
-    pub limit: Option<usize>,
-    pub max_file_size: Option<u64>,
-    pub options: SearchOptions,
-    pub excluded_dirs: Vec<PathBuf>,
-    pub filters: Vec<FilterType>,
-}
-
-/// Builder for a [`Search`] instance, allowing for more complex searches.
+/// A reusable query. Start with [`Search::in_dir`] for regular files.
+///
+/// The 2.x [`Default`] constructor retains mixed entry types, including the root,
+/// for existing callers. Select [`Self::files`] or [`Self::directories`] explicitly.
+#[derive(Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct SearchBuilder {
-    /// The location to search in, defaults to the current directory.
-    search_location: PathBuf,
-    /// Additional locations to search in.
-    more_locations: Option<Vec<PathBuf>>,
-    /// The search input, default will get all files from locations.
-    search_input: Option<String>,
-    /// The file extension to search for, defaults to get all extensions.
-    file_extensions: Vec<String>,
-    /// The minimum depth at which results are yielded.
-    min_depth: Option<usize>,
-    /// The depth to search to, defaults to no limit.
-    depth: Option<usize>,
-    /// The limit of results to return, defaults to no limit.
-    limit: Option<usize>,
-    /// Skip files larger than this many bytes during traversal.
-    max_file_size: Option<u64>,
-    /// Behavior toggles for the search.
-    options: SearchOptions,
-    /// Directory names or paths to exclude from traversal.
-    excluded_dirs: Vec<PathBuf>,
-    /// Filters Vector, defaults to empty vec
-    filters: Vec<FilterType>,
+    pub(crate) root: PathBuf,
+    pub(crate) extra: Vec<PathBuf>,
+    pub(crate) name: Option<Name>,
+    pub(crate) strict: bool,
+    pub(crate) legacy_ext: Option<String>,
+    pub(crate) extensions: Vec<String>,
+    pub(crate) includes: Vec<String>,
+    pub(crate) excludes: Vec<String>,
+    pub(crate) insensitive: bool,
+    pub(crate) target: Option<SearchTarget>,
+    pub(crate) min_depth: usize,
+    pub(crate) depth: Option<usize>,
+    pub(crate) limit: Option<usize>,
+    pub(crate) filters: Vec<FilterType>,
+    pub(crate) max_bytes: Option<u64>,
+    pub(crate) recent: Option<Duration>,
+    pub(crate) hidden: bool,
+    pub(crate) git_ignore: bool,
+    pub(crate) standard: bool,
+    pub(crate) follow: bool,
+    pub(crate) same_fs: bool,
+    pub(crate) threads: Option<usize>,
+    pub(crate) excluded_dirs: Vec<PathBuf>,
+}
+
+impl Default for SearchBuilder {
+    fn default() -> Self {
+        Self {
+            root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            extra: vec![],
+            name: None,
+            strict: false,
+            legacy_ext: None,
+            extensions: vec![],
+            includes: vec![],
+            excludes: vec![],
+            insensitive: false,
+            target: None,
+            min_depth: 0,
+            depth: None,
+            limit: None,
+            filters: vec![],
+            max_bytes: None,
+            recent: None,
+            hidden: false,
+            git_ignore: true,
+            standard: true,
+            follow: false,
+            same_fs: false,
+            threads: None,
+            excluded_dirs: vec![],
+        }
+    }
 }
 
 impl SearchBuilder {
-    /// Build a new [`Search`] instance.
-    #[allow(deprecated)]
+    /// Stream entries with native paths, file types and per-entry errors.
+    /// By default traversal is lazy and runs on the calling thread. Set
+    /// [`Self::threads`] above one for bounded, unordered parallel delivery.
+    ///
+    /// # Errors
+    /// Returns invalid patterns, invalid depth ranges and worker startup failures.
+    pub fn walk(&self) -> Result<Walk, SearchError> {
+        Walk::new(self, self.threads.unwrap_or(1))
+    }
+
+    /// Collect and sort by native path in ascending order.
+    /// A configured limit selects an arbitrary subset **before** sorting.
+    ///
+    /// # Errors
+    /// Returns the first configuration, traversal or filter error.
+    pub fn sorted_paths(&self) -> Result<Vec<PathBuf>, SearchError> {
+        let mut paths = self
+            .walk()?
+            .map(|entry| entry.map(DirEntry::into_path))
+            .collect::<Result<Vec<_>, _>>()?;
+        paths.sort_unstable();
+        Ok(paths)
+    }
+
+    /// Stream display strings, skipping errors and replacing invalid UTF-8.
+    /// Like [`Self::build_paths`] and [`Self::build_results`], defaults to a
+    /// parallel walk. Use [`Self::walk`] for native entries and diagnostics.
     pub fn build(&self) -> Search {
-        Search::new(self.config())
+        Search(self.build_paths())
     }
 
-    /// Build a search that yields lossless [`PathBuf`] values.
-    ///
-    /// This is preferable to [`SearchBuilder::build`] when paths may contain
-    /// non-UTF-8 bytes or when the caller will immediately convert strings
-    /// back into paths.
-    ///
-    /// [`PathBuf`]: std::path::PathBuf
+    /// Stream native paths, skipping errors including invalid query patterns.
     pub fn build_paths(&self) -> SearchPaths {
-        SearchPaths::new(self.config())
+        SearchPaths(self.build_results())
     }
 
-    /// Build a search that yields traversal errors as well as lossless paths.
-    ///
-    /// The regular builders skip unreadable entries for convenience. Use this
-    /// method when callers need to report permission, symbolic-link, or other
-    /// filesystem errors.
+    /// Stream native paths and errors. Setup failures are the first and only item.
     pub fn build_results(&self) -> SearchResults {
-        SearchResults::new(self.config())
+        SearchResults::new(self)
     }
 
-    fn config(&self) -> SearchConfig {
-        SearchConfig {
-            search_location: self.search_location.clone(),
-            more_locations: self.more_locations.clone(),
-            search_input: self.search_input.clone(),
-            file_extensions: self.file_extensions.clone(),
-            min_depth: self.min_depth,
-            depth: self.depth,
-            limit: self.limit,
-            max_file_size: self.max_file_size,
-            options: self.options,
-            excluded_dirs: self.excluded_dirs.clone(),
-            filters: self.filters.clone(),
-        }
-    }
-
-    /// Set the search location to search in.
-    /// ## Notes
-    /// - Will replace `~` with [home directory](https://en.wikipedia.org/wiki/Home_directory)
-    /// ### Arguments
-    /// * `location` - The location to search in.
-    /// ### Examples
-    /// ```rust
-    /// use rust_search::SearchBuilder;
-    ///
-    /// let search: Vec<String> = SearchBuilder::default()
-    ///     .location("src")
-    ///     .build()
-    ///     .collect();
-    /// ```
-    pub fn location(mut self, location: impl AsRef<Path>) -> Self {
-        self.search_location = replace_tilde_with_home_dir(location);
+    /// Replace the primary root. A leading standalone `~` expands to the home directory.
+    pub fn location(mut self, root: impl AsRef<Path>) -> Self {
+        self.root = replace_tilde_with_home_dir(root);
         self
     }
 
-    /// Set the search input.
-    /// ### Arguments
-    /// * `input` - The search input.
-    /// ### Examples
-    /// ```rust
-    /// use rust_search::SearchBuilder;
-    ///
-    /// let search: Vec<String> = SearchBuilder::default()
-    ///     .search_input("Search")
-    ///     .build()
-    ///     .collect();
-    /// ```
+    /// Replace additional roots. Overlapping roots yield each matching path once.
+    pub fn more_locations(mut self, roots: Vec<impl AsRef<Path>>) -> Self {
+        self.extra = roots.into_iter().map(replace_tilde_with_home_dir).collect();
+        self
+    }
+
+    /// Add a root without replacing existing ones.
+    pub fn also_in(mut self, root: impl AsRef<Path>) -> Self {
+        self.extra.push(replace_tilde_with_home_dir(root));
+        self
+    }
+
+    /// Legacy regex search. Invalid expressions are treated as literal text.
+    /// Prefer [`Self::name_contains`] for user input or [`Self::name_regex`] for validation.
     pub fn search_input(mut self, input: impl Into<String>) -> Self {
-        self.search_input = Some(input.into());
+        self.name = Some(Name::Legacy(input.into()));
         self
     }
 
-    /// Set the file extension to search for.
-    /// ### Arguments
-    /// * `ext` - The file extension to search for.
-    /// ### Examples
-    /// ```rust
-    /// use rust_search::SearchBuilder;
-    ///
-    /// let search: Vec<String> = SearchBuilder::default()
-    ///     .ext("rs")
-    ///     .build()
-    ///     .collect();
-    /// ```
+    /// Match a literal substring of the filename, including the extension.
+    pub fn name_contains(mut self, text: impl Into<String>) -> Self {
+        self.name = Some(Name::Literal(text.into()));
+        self.strict = false;
+        self
+    }
+
+    /// Match a literal filename. With an extension filter, match the stem instead.
+    pub fn name_exact(mut self, text: impl Into<String>) -> Self {
+        self.name = Some(Name::Literal(text.into()));
+        self.strict = true;
+        self
+    }
+
+    /// Match a regular expression against the complete filename, including extension.
+    /// Use anchors for a whole-name match. Invalid expressions produce an error.
+    pub fn name_regex(mut self, pattern: impl Into<String>) -> Self {
+        self.name = Some(Name::Regex(pattern.into()));
+        self.strict = false;
+        self
+    }
+
+    /// Legacy extension expression without the leading dot. Supports `(js|ts)`
+    /// and `*` (any extension or none). Use [`Self::extensions`] for literal values.
     pub fn ext(mut self, ext: impl Into<String>) -> Self {
-        let ext: String = ext.into();
-        // Remove the dot if it's there.
-        self.file_extensions = vec![ext
-            .strip_prefix('.')
-            .map_or_else(|| ext.clone(), str::to_owned)];
+        self.extensions.clear();
+        let ext = ext.into();
+        self.legacy_ext = (ext != "*").then(|| strip_dot(ext));
         self
     }
 
-    /// Set one or more file extensions to search for.
-    ///
-    /// Leading dots are optional. Calling this method or [`SearchBuilder::ext`]
-    /// replaces any extensions configured by an earlier call.
-    pub fn extensions<I, S>(mut self, extensions: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        self.file_extensions = extensions
+    /// Replace the extension filter with literal final suffixes. Leading dots
+    /// are optional. An empty list removes the filter.
+    pub fn extensions(mut self, extensions: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.legacy_ext = None;
+        self.extensions = extensions
             .into_iter()
-            .map(Into::into)
-            .map(|extension: String| {
-                extension
-                    .strip_prefix('.')
-                    .map_or_else(|| extension.clone(), str::to_owned)
-            })
+            .map(|s| strip_dot(s.into()))
             .collect();
         self
     }
 
-    /// Add a filter to the search function.
-    /// ### Arguments
-    /// * `filter` - Closure getting dir: `DirEntry` variable to modify
-    /// ### Examples
-    /// ```rust
-    /// use rust_search::{FileSize, FilterExt, SearchBuilder};
-    /// use std::time::{Duration, SystemTime};
-    ///
-    /// let search: Vec<String> = SearchBuilder::default()
-    ///     .location("~/path/to/directory")
-    ///     .file_size_greater(FileSize::Kilobyte(200.0))
-    ///     .file_size_smaller(FileSize::Megabyte(10.0))
-    ///     .created_after(SystemTime::now() - Duration::from_secs(3600 * 24 * 10))
-    ///     .created_before(SystemTime::now())
-    ///     .modified_after(SystemTime::now() - Duration::from_secs(3600 * 24 * 5))
-    ///     .custom_filter(|dir| dir.metadata().is_ok_and(|metadata| metadata.is_file()))
-    ///     .custom_filter(|dir| {
-    ///         dir.metadata()
-    ///             .is_ok_and(|metadata| !metadata.permissions().readonly())
-    ///     })
-    ///     .build()
-    ///     .collect();
-    /// ```
-    pub fn filter(mut self, filter: FilterType) -> Self {
-        self.filters.push(filter);
+    /// Add an alternative root-relative glob. Use `**/*.rs` to cross directories.
+    pub fn glob(mut self, pattern: impl Into<String>) -> Self {
+        self.includes.push(pattern.into());
         self
     }
 
-    /// Add a custom result filter that exposes the [`DirEntry`] directly.
-    ///
-    /// Capturing closures are supported. Because searches run in parallel, the
-    /// closure must be thread-safe and unwind-safe.
-    /// ### Examples
-    /// ```rust
-    /// use rust_search::SearchBuilder;
-    ///
-    /// let extension = "rs";
-    /// let search: Vec<String> = SearchBuilder::default()
-    ///     .custom_filter(move |dir| {
-    ///         dir.path()
-    ///             .extension()
-    ///             .is_some_and(|ext| ext == std::ffi::OsStr::new(extension))
-    ///     })
-    ///     .build()
-    ///     .collect();
-    /// ```
-    pub fn custom_filter<F>(self, f: F) -> Self
-    where
-        F: Fn(&DirEntry) -> bool + Send + Sync + UnwindSafe + RefUnwindSafe + 'static,
-    {
-        self.filter(FilterType::custom(f))
+    /// Exclude a root-relative glob, pruning matched directories. Exclusions win over includes.
+    pub fn exclude_glob(mut self, pattern: impl Into<String>) -> Self {
+        self.excludes.push(pattern.into());
+        self
     }
 
-    /// Set the depth to search to, meaning how many subdirectories to search in.
-    /// ### Arguments
-    /// * `depth` - The depth to search to.
-    /// ### Examples
-    /// ```rust
-    /// use rust_search::SearchBuilder;
-    ///
-    /// let search: Vec<String> = SearchBuilder::default()
-    ///     .depth(1)
-    ///     .build()
-    ///     .collect();
-    /// ```
+    /// Match the whole legacy name or stem. For literal matching prefer [`Self::name_exact`].
+    pub const fn strict(mut self) -> Self {
+        self.strict = true;
+        self
+    }
+
+    /// Use case-insensitive name, extension and glob matching. Ignore files and
+    /// [`Self::exclude_dir`] keep their own case semantics.
+    pub const fn ignore_case(mut self) -> Self {
+        self.insensitive = true;
+        self
+    }
+
+    /// Keep regular files only.
+    pub const fn files(mut self) -> Self {
+        self.target = Some(SearchTarget::Files);
+        self
+    }
+
+    /// Keep child directories only.
+    pub const fn directories(mut self) -> Self {
+        self.target = Some(SearchTarget::Directories);
+        self
+    }
+
+    /// Keep files, symbolic links and child directories.
+    pub const fn files_and_directories(mut self) -> Self {
+        self.target = Some(SearchTarget::FilesAndDirectories);
+        self
+    }
+
+    /// Maximum depth, with the root at zero and immediate children at one.
     pub const fn depth(mut self, depth: usize) -> Self {
         self.depth = Some(depth);
         self
     }
 
-    /// Set the minimum depth at which matching entries are returned.
-    ///
-    /// Traversal still begins at each configured root. A value of `1` omits
-    /// root entries, while `2` starts yielding entries one level below them.
+    /// Minimum result depth. Shallower directories can still be traversed.
     pub const fn min_depth(mut self, depth: usize) -> Self {
-        self.min_depth = Some(depth);
+        self.min_depth = depth;
         self
     }
 
-    /// Set the limit of results to return. This will limit the amount of results returned.
-    /// ### Arguments
-    /// * `limit` - The limit of results to return.
-    /// ### Examples
-    /// ```rust
-    /// use rust_search::SearchBuilder;
-    ///
-    /// let search: Vec<String> = SearchBuilder::default()
-    ///     .limit(5)
-    ///     .build()
-    ///     .collect();
-    /// ```
+    /// Stop after any `limit` distinct matches. Errors do not count toward the limit.
     pub const fn limit(mut self, limit: usize) -> Self {
         self.limit = Some(limit);
         self
     }
 
-    /// Skip files larger than `size` while walking.
-    ///
-    /// Applying the limit in the walker is cheaper than a metadata-based
-    /// custom filter because oversized files never reach the result callback.
+    /// Skip regular files larger than this many bytes. Accepts a u64 or [`crate::FileSize`].
     pub fn max_file_size(mut self, size: impl Into<u64>) -> Self {
-        self.max_file_size = Some(size.into());
+        self.max_bytes = Some(size.into());
         self
     }
 
-    /// Searches for exact match.
-    ///
-    /// For example, if the search input is "Search", the file "Search.rs" will be found, but not "Searcher.rs".
-    /// ### Examples
-    /// ```rust
-    /// use rust_search::SearchBuilder;
-    ///
-    /// let search: Vec<String> = SearchBuilder::default()
-    ///     .search_input("name")
-    ///     .strict()
-    ///     .build()
-    ///     .collect();
-    /// ```
-    pub const fn strict(mut self) -> Self {
-        self.options.matching = MatchMode::Strict;
+    /// Match modification times in the inclusive interval ending at traversal start.
+    pub const fn modified_within(mut self, age: Duration) -> Self {
+        self.recent = Some(age);
         self
     }
 
-    /// Set search option to be case insensitive.
-    ///
-    /// For example, if the search input is "Search", the file "search.rs" will be found.
-    /// ### Examples
-    /// ```rust
-    /// use rust_search::SearchBuilder;
-    ///
-    /// let search: Vec<String> = SearchBuilder::default()
-    ///     .search_input("name")
-    ///     .ignore_case()
-    ///     .build()
-    ///     .collect();
-    /// ```
-    pub const fn ignore_case(mut self) -> Self {
-        self.options.case_matching = CaseMatching::IgnoreCase;
+    /// Add a metadata or custom result filter. See [`crate::FilterExt`].
+    pub fn filter(mut self, filter: FilterType) -> Self {
+        self.filters.push(filter);
         self
     }
 
-    /// Searches for hidden files.
-    /// ### Examples
-    /// ```rust
-    /// use rust_search::SearchBuilder;
-    ///
-    /// let search: Vec<String> = SearchBuilder::default()
-    ///     .hidden()
-    ///     .build()
-    ///     .collect();
-    /// ```
-    pub const fn hidden(mut self) -> Self {
-        self.options.hidden = Hidden::Include;
-        self
-    }
-
-    /// Choose whether to respect `.gitignore` files.
-    ///
-    /// This is enabled by default. Pass `false` to include files ignored by
-    /// `.gitignore`.
-    /// ### Examples
-    /// ```rust
-    /// use rust_search::SearchBuilder;
-    ///
-    /// let search: Vec<String> = SearchBuilder::default()
-    ///     .git_ignore(false)
-    ///     .build()
-    ///     .collect();
-    /// ```
-    pub const fn git_ignore(mut self, enabled: bool) -> Self {
-        self.options.git_ignore = if enabled {
-            GitIgnore::Respect
-        } else {
-            GitIgnore::Ignore
-        };
-        self
-    }
-
-    /// Return only files and symbolic links, which is the default.
-    pub const fn files(mut self) -> Self {
-        self.options.target = SearchTarget::Files;
-        self
-    }
-
-    /// Return only directories below the configured search roots.
-    pub const fn directories(mut self) -> Self {
-        self.options.target = SearchTarget::Directories;
-        self
-    }
-
-    /// Return files, symbolic links, and directories below the search roots.
-    pub const fn files_and_directories(mut self) -> Self {
-        self.options.target = SearchTarget::FilesAndDirectories;
-        self
-    }
-
-    /// Follow symbolic links while traversing directories.
-    ///
-    /// Link following is disabled by default. The walker detects symbolic-link
-    /// loops and stops descending through them.
-    pub const fn follow_links(mut self, enabled: bool) -> Self {
-        self.options.follow_links = enabled;
-        self
-    }
-
-    /// Choose whether traversal may cross filesystem boundaries.
-    ///
-    /// Pass `true` to keep each search root on its original filesystem. This
-    /// can prevent unexpectedly expensive walks into network or mounted
-    /// filesystems. It is disabled by default for compatibility.
-    pub const fn same_file_system(mut self, enabled: bool) -> Self {
-        self.options.same_file_system = enabled;
-        self
-    }
-
-    /// Set the number of parallel walker threads.
-    ///
-    /// A value of zero restores the underlying walker's automatic heuristic.
-    /// If this is not called, `rust_search` uses twice the available parallelism
-    /// because directory traversal is generally I/O-bound.
-    pub const fn threads(mut self, threads: usize) -> Self {
-        self.options.threads = Some(threads);
-        self
-    }
-
-    /// Exclude a directory name or path from traversal.
-    ///
-    /// Passing `"node_modules"` excludes every directory with that name.
-    /// Passing a path such as `"frontend/node_modules"` excludes matching
-    /// path suffixes.
-    /// ### Examples
-    /// ```rust
-    /// use rust_search::SearchBuilder;
-    ///
-    /// let search: Vec<String> = SearchBuilder::default()
-    ///     .exclude_dir("node_modules")
-    ///     .build()
-    ///     .collect();
-    /// ```
-    pub fn exclude_dir(mut self, dir: impl AsRef<Path>) -> Self {
-        self.excluded_dirs.push(dir.as_ref().to_path_buf());
-        self
-    }
-
-    /// Exclude directory names or paths from traversal.
-    ///
-    /// ### Examples
-    /// ```rust
-    /// use rust_search::SearchBuilder;
-    ///
-    /// let search: Vec<String> = SearchBuilder::default()
-    ///     .exclude_dirs(["node_modules", "target"])
-    ///     .build()
-    ///     .collect();
-    /// ```
-    pub fn exclude_dirs<I, P>(mut self, dirs: I) -> Self
+    /// Keep entries that satisfy this predicate. A false result never prunes descendants.
+    pub fn custom_filter<F>(self, f: F) -> Self
     where
-        I: IntoIterator<Item = P>,
-        P: AsRef<Path>,
+        F: Fn(&DirEntry) -> bool + Send + Sync + 'static,
     {
-        self.excluded_dirs
-            .extend(dirs.into_iter().map(|dir| dir.as_ref().to_path_buf()));
+        self.filter(FilterType::custom(f))
+    }
+
+    /// Include hidden entries. Ignore files still apply.
+    pub const fn hidden(mut self) -> Self {
+        self.hidden = true;
         self
     }
 
-    /// Add extra locations to search in, in addition to the main location.
-    /// ## Notes
-    /// - Will replace `~` with [home directory](https://en.wikipedia.org/wiki/Home_directory)
-    /// ### Arguments
-    /// * `more_locations` - locations to search in.
-    /// ### Examples
-    /// ```rust
-    /// use rust_search::SearchBuilder;
-    ///
-    /// let search: Vec<String> = SearchBuilder::default()
-    ///     .more_locations(vec!["/Users/username/b/", "/Users/username/c/"])
-    ///     .build()
-    ///     .collect();
-    /// ```
-    pub fn more_locations(mut self, more_locations: Vec<impl AsRef<Path>>) -> Self {
-        self.more_locations = Some(
-            more_locations
-                .into_iter()
-                .map(replace_tilde_with_home_dir)
-                .collect(),
-        );
+    /// Toggle local `.gitignore` files. Other ignore sources remain active.
+    pub const fn git_ignore(mut self, enabled: bool) -> Self {
+        self.git_ignore = enabled;
+        self
+    }
+
+    /// Turn off hidden, Git, global, parent and `.ignore` filtering, or restore
+    /// the repository defaults. Explicit exclusions still apply.
+    pub const fn standard_filters(mut self, enabled: bool) -> Self {
+        self.standard = enabled;
+        self.hidden = !enabled;
+        self.git_ignore = enabled;
+        self
+    }
+
+    /// Follow symbolic links below the root. Loops are reported as traversal errors.
+    pub const fn follow_links(mut self, enabled: bool) -> Self {
+        self.follow = enabled;
+        self
+    }
+
+    /// Stay on each root's filesystem where supported by the underlying walker.
+    pub const fn same_file_system(mut self, enabled: bool) -> Self {
+        self.same_fs = enabled;
+        self
+    }
+
+    /// One selects a lazy walk. Zero lets the parallel walker choose its worker count.
+    /// Explicit parallel counts must be between 2 and 256.
+    pub const fn threads(mut self, threads: usize) -> Self {
+        self.threads = Some(threads);
+        self
+    }
+
+    /// Prune child directories by exact name or path suffix, e.g. `vendor/build`.
+    pub fn exclude_dir(mut self, dir: impl AsRef<Path>) -> Self {
+        self.excluded_dirs.push(dir.as_ref().to_owned());
+        self
+    }
+
+    /// Prune several child directories as in [`Self::exclude_dir`].
+    pub fn exclude_dirs(mut self, dirs: impl IntoIterator<Item = impl AsRef<Path>>) -> Self {
+        self.excluded_dirs
+            .extend(dirs.into_iter().map(|p| p.as_ref().to_owned()));
         self
     }
 }
 
-impl Default for SearchBuilder {
-    /// With this default, the search will get all files from the current directory.
-    fn default() -> Self {
-        Self {
-            search_location: std::env::current_dir().expect("Failed to get current directory"),
-            more_locations: None,
-            search_input: None,
-            file_extensions: Vec::new(),
-            min_depth: None,
-            depth: None,
-            limit: None,
-            max_file_size: None,
-            options: SearchOptions {
-                matching: MatchMode::Contains,
-                case_matching: CaseMatching::CaseSensitive,
-                hidden: Hidden::Exclude,
-                git_ignore: GitIgnore::Respect,
-                target: SearchTarget::Files,
-                follow_links: false,
-                same_file_system: false,
-                threads: None,
-            },
-            excluded_dirs: Vec::new(),
-            filters: vec![],
-        }
+fn strip_dot(mut text: String) -> String {
+    if text.starts_with('.') {
+        text.remove(0);
     }
+    text
 }

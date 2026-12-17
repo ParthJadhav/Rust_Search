@@ -1,0 +1,198 @@
+use crate::{CancellationToken, SearchBuilder, SearchError};
+use nucleo_matcher::{
+    pattern::{Atom, AtomKind, CaseMatching, Normalization},
+    Config, Matcher, Utf32Str,
+};
+use std::{
+    cmp::Reverse,
+    collections::BinaryHeap,
+    path::{Path, PathBuf},
+};
+
+struct Candidate {
+    path: PathBuf,
+    text: String,
+}
+
+/// An in-memory set of paths for repeated fuzzy queries. Requires the `fuzzy`
+/// feature. Filesystem changes become visible only after [`Self::refresh`].
+pub struct Snapshot {
+    query: SearchBuilder,
+    rows: Vec<Candidate>,
+}
+
+impl SearchBuilder {
+    /// Scan once to prepare a reusable fuzzy search. Requires the `fuzzy` feature.
+    ///
+    /// # Errors
+    /// Fails on the first search error or if `limit` is set. Truncating the
+    /// walk first would let a good match disappear before ranking.
+    pub fn snapshot(&self) -> Result<Snapshot, SearchError> {
+        if self.limit.is_some() {
+            return Err(SearchError::InvalidOptions(
+                "remove limit before building a snapshot and pass k to top_k",
+            ));
+        }
+        let rows = self
+            .sorted_paths()?
+            .into_iter()
+            .map(|path| {
+                // Root order, rather than parallel arrival order, determines the
+                // display text for a path covered by more than one root.
+                let relative = std::iter::once(&self.root)
+                    .chain(&self.extra)
+                    .filter_map(|root| path.strip_prefix(root).ok())
+                    .find(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| path.file_name().map_or(&path, Path::new));
+                let text = relative.to_string_lossy().into_owned();
+                #[cfg(windows)]
+                let text = text.replace('\\', "/");
+                Candidate { path, text }
+            })
+            .collect();
+        Ok(Snapshot {
+            query: self.clone(),
+            rows,
+        })
+    }
+}
+
+impl Snapshot {
+    /// Number of searchable paths.
+    pub const fn len(&self) -> usize {
+        self.rows.len()
+    }
+    /// True when the scan yielded no paths.
+    pub const fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    /// Repeat the original query. The old snapshot survives a failed refresh.
+    ///
+    /// # Errors
+    /// Returns the first failure from [`SearchBuilder::snapshot`].
+    pub fn refresh(&mut self) -> Result<(), SearchError> {
+        *self = self.query.snapshot()?;
+        Ok(())
+    }
+
+    /// Rank relative paths by fuzzy subsequence match. Matching ignores case.
+    /// Exact ASCII-case-insensitive filenames and stems get priority. Ties
+    /// use shorter relative text, then ascending native path. Empty input
+    /// returns the first `k` paths in native order.
+    pub fn top_k(&self, query: &str, k: usize) -> Vec<&Path> {
+        self.session().top_k(query, k)
+    }
+
+    /// Start a sequence of related edits. Each session has independent state.
+    pub fn session(&self) -> Session<'_> {
+        Session {
+            snapshot: self,
+            matcher: Matcher::new(Config::DEFAULT.match_paths()),
+            previous: String::new(),
+            matched: Vec::new(),
+        }
+    }
+}
+
+/// Stateful fuzzy matching. Extending an ASCII query only scores paths that
+/// survived the previous query. Deleting or replacing text starts a fresh pass.
+pub struct Session<'a> {
+    snapshot: &'a Snapshot,
+    matcher: Matcher,
+    previous: String,
+    matched: Vec<usize>,
+}
+
+impl<'a> Session<'a> {
+    /// Return up to `k` best paths across the whole snapshot.
+    pub fn top_k(&mut self, query: &str, k: usize) -> Vec<&'a Path> {
+        self.rank(query, k, None).unwrap_or_default()
+    }
+
+    /// Rank while checking a token that can be signalled from another thread.
+    ///
+    /// # Errors
+    /// Returns [`SearchError::Cancelled`] without committing partial results.
+    pub fn top_k_cancellable(
+        &mut self,
+        query: &str,
+        k: usize,
+        token: &CancellationToken,
+    ) -> Result<Vec<&'a Path>, SearchError> {
+        self.rank(query, k, Some(token))
+    }
+
+    fn rank(
+        &mut self,
+        query: &str,
+        k: usize,
+        token: Option<&CancellationToken>,
+    ) -> Result<Vec<&'a Path>, SearchError> {
+        let cancelled = || token.is_some_and(CancellationToken::is_cancelled);
+        if cancelled() {
+            return Err(SearchError::Cancelled);
+        }
+        let rows = &self.snapshot.rows;
+        if query.is_empty() || k == 0 {
+            self.previous.clear();
+            self.matched.clear();
+            return Ok(rows.iter().take(k).map(|row| row.path.as_path()).collect());
+        }
+        let refine =
+            !self.previous.is_empty() && query.is_ascii() && query.starts_with(&self.previous);
+        let count = if refine {
+            self.matched.len()
+        } else {
+            rows.len()
+        };
+        let mut matched = Vec::new();
+        let mut best = BinaryHeap::new();
+        let atom = Atom::new(
+            query,
+            CaseMatching::Ignore,
+            Normalization::Smart,
+            AtomKind::Fuzzy,
+            false,
+        );
+        let mut buf = Vec::new();
+        for pos in 0..count {
+            if cancelled() {
+                return Err(SearchError::Cancelled);
+            }
+            let i = if refine { self.matched[pos] } else { pos };
+            let row = &rows[i];
+            let Some(score) = atom.score(Utf32Str::new(&row.text, &mut buf), &mut self.matcher)
+            else {
+                continue;
+            };
+            matched.push(i);
+            let exact =
+                |s: &std::ffi::OsStr| s.to_str().is_some_and(|s| s.eq_ignore_ascii_case(query));
+            let key = (
+                !row.path.file_name().is_some_and(exact),
+                !row.path.file_stem().is_some_and(exact),
+                Reverse(score),
+                row.text.len(),
+                i,
+            );
+            if best.len() < k {
+                best.push(key);
+            } else if let Some(mut worst) = best.peek_mut() {
+                if key < *worst {
+                    *worst = key;
+                }
+            }
+        }
+        if cancelled() {
+            return Err(SearchError::Cancelled);
+        }
+        query.clone_into(&mut self.previous);
+        self.matched = matched;
+        Ok(best
+            .into_sorted_vec()
+            .into_iter()
+            .map(|key| rows[key.4].path.as_path())
+            .collect())
+    }
+}

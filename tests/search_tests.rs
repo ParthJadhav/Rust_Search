@@ -162,8 +162,9 @@ fn zero_limit_returns_immediately_without_results() {
 }
 
 #[test]
-fn default_search_returns_files_not_directories() {
+fn files_search_returns_files_not_directories() {
     let results: Vec<String> = SearchBuilder::default()
+        .files()
         .location(fixtures_path())
         .build()
         .collect();
@@ -232,7 +233,7 @@ fn search_strict_without_extension_matches_exact_stem() {
 }
 
 #[test]
-fn search_input_is_literal_and_never_panics_on_regex_characters() {
+fn invalid_legacy_regex_falls_back_to_literal() {
     let dir = temp_fixture_dir("literal_query");
     fs::write(dir.join("[draft].txt"), "draft").expect("failed to write fixture");
     fs::write(dir.join("ordinary.txt"), "ordinary").expect("failed to write fixture");
@@ -249,7 +250,7 @@ fn search_input_is_literal_and_never_panics_on_regex_characters() {
 }
 
 #[test]
-fn extension_is_literal_when_it_contains_glob_characters() {
+fn invalid_legacy_extension_falls_back_to_literal() {
     let dir = temp_fixture_dir("literal_extension");
     fs::write(dir.join("unusual.["), "fixture").expect("failed to write fixture");
 
@@ -496,6 +497,7 @@ fn build_paths_preserves_non_utf8_paths() {
 
     let results: Vec<PathBuf> = SearchBuilder::default()
         .location(&dir)
+        .files()
         .build_paths()
         .collect();
 

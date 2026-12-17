@@ -1,6 +1,5 @@
-use rayon::prelude::*;
 use std::borrow::Cow;
-use std::cmp::Ordering;
+use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
 use strsim::jaro_winkler;
 
@@ -9,10 +8,9 @@ use strsim::jaro_winkler;
 /// * `path` - The path to replace the tilde with the home directory
 pub fn replace_tilde_with_home_dir(path: impl AsRef<Path>) -> PathBuf {
     let path = path.as_ref();
-    if path.starts_with("~") {
-        if let Some(home_dir) = dirs::home_dir() {
-            // Remove the tilde from the path and append it to the home directory
-            return home_dir.join(path.strip_prefix("~").unwrap());
+    if let Ok(relative) = path.strip_prefix("~") {
+        if let Some(home) = std::env::home_dir() {
+            return home.join(relative);
         }
     }
     path.to_path_buf()
@@ -24,36 +22,17 @@ fn file_name_from_path(path: &Path) -> Cow<'_, str> {
         .to_string_lossy()
 }
 
-/// This function can be used to sort the given vector on basis of similarity between the input & the vector
+/// Sort display paths by decreasing case-insensitive Jaro-Winkler filename
+/// similarity, preserving input order on ties. This does not filter results.
 ///
-/// ### Arguments
-/// * `&mut vector` - it needs a mutable reference to the vector
-/// ### Examples
-/// ```rust
-/// use rust_search::{SearchBuilder, similarity_sort};
-///
-/// let search_input = "fly";
-/// let mut search: Vec<String> = SearchBuilder::default()
-///     .location("~/Desktop/")
-///     .search_input(search_input)
-///     .depth(1)
-///     .ignore_case()
-///     .build()
-///     .collect();
-///
-/// similarity_sort(&mut search, &search_input);
-/// for path in search {
-///     println!("{:?}", path);
-/// }
 /// ```
-///
-/// search **without** similarity sort
-/// `["afly.txt", "bfly.txt", "flyer.txt", "fly.txt"]`
-///
-/// search **with** similarity sort
-/// `["fly.txt", "flyer.txt", "afly.txt", "bfly.txt",]`
-pub fn similarity_sort(vector: &mut [String], input: &str) {
-    similarity_sort_impl(vector, input);
+/// use rust_search::similarity_sort;
+/// let mut paths = vec![String::from("zzz"), String::from("foo"), String::from("food")];
+/// similarity_sort(&mut paths, "foo");
+/// assert_eq!(paths, ["foo", "food", "zzz"]);
+/// ```
+pub fn similarity_sort<T: AsMut<[String]> + ?Sized>(vector: &mut T, input: &str) {
+    similarity_sort_impl(vector.as_mut(), input);
 }
 
 /// Sort paths by their filename similarity to `input`.
@@ -63,48 +42,14 @@ pub fn similarity_sort_paths(vector: &mut [PathBuf], input: &str) {
     similarity_sort_impl(vector, input);
 }
 
-fn similarity_sort_impl<T>(vector: &mut [T], input: &str)
-where
-    T: AsRef<Path> + Sync,
-{
-    const PARALLEL_SORT_THRESHOLD: usize = 5000;
+fn similarity_sort_impl<T: AsRef<Path>>(vector: &mut [T], input: &str) {
     let input = input.to_lowercase();
-    // Schwartzian transform: precompute all scores, then sort by score.
-    // Use parallel scoring only for large datasets where rayon overhead is worthwhile.
-    let mut scored: Vec<(usize, f64)> = if vector.len() >= PARALLEL_SORT_THRESHOLD {
-        vector
-            .par_iter()
-            .enumerate()
-            .map(|(i, path)| {
-                let name = file_name_from_path(path.as_ref()).to_lowercase();
-                (i, jaro_winkler(&name, &input))
-            })
-            .collect()
-    } else {
-        vector
-            .iter()
-            .enumerate()
-            .map(|(i, path)| {
-                let name = file_name_from_path(path.as_ref()).to_lowercase();
-                (i, jaro_winkler(&name, &input))
-            })
-            .collect()
-    };
-    scored.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
-
-    // Reorder vector in-place according to the sorted indices.
-    let order: Vec<usize> = scored.into_iter().map(|(i, _)| i).collect();
-    apply_permutation(vector, order);
-}
-
-fn apply_permutation<T>(v: &mut [T], mut order: Vec<usize>) {
-    for i in 0..v.len() {
-        while order[i] != i {
-            let j = order[i];
-            v.swap(i, j);
-            order.swap(i, j);
-        }
-    }
+    // Jaro-Winkler is a nonnegative finite score. The bit ordering agrees
+    // with numeric ordering, so the stable cached-key sort computes it once.
+    vector.sort_by_cached_key(|path| {
+        let name = file_name_from_path(path.as_ref()).to_lowercase();
+        Reverse(jaro_winkler(&name, &input).to_bits())
+    });
 }
 
 #[cfg(test)]
