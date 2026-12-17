@@ -69,7 +69,7 @@ fn search_supports_multiple_extensions() {
     assert!(results.iter().all(|result| {
         Path::new(result)
             .extension()
-            .is_some_and(|extension| extension == "rs" || extension == "txt")
+            .map_or(false, |extension| extension == "rs" || extension == "txt")
     }));
 }
 
@@ -454,7 +454,7 @@ fn build_paths_returns_pathbuf_results() {
     assert!(!results.is_empty());
     assert!(results
         .iter()
-        .all(|result| result.extension().is_some_and(|ext| ext == "rs")));
+        .all(|result| result.extension().map_or(false, |ext| ext == "rs")));
 }
 
 #[test]

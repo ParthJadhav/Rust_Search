@@ -3,12 +3,28 @@ use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
 use strsim::jaro_winkler;
 
+#[rustversion::since(1.79)]
+#[clippy::msrv = "1.79"]
+pub fn absolute(path: &Path) -> std::io::Result<PathBuf> {
+    std::path::absolute(path)
+}
+
+#[rustversion::before(1.79)]
+pub fn absolute(path: &Path) -> std::io::Result<PathBuf> {
+    if path.is_absolute() {
+        Ok(path.to_owned())
+    } else {
+        Ok(std::env::current_dir()?.join(path))
+    }
+}
+
 /// Replace the tilde with the home directory, if it exists
 /// ### Arguments
 /// * `path` - The path to replace the tilde with the home directory
 pub fn replace_tilde_with_home_dir(path: impl AsRef<Path>) -> PathBuf {
     let path = path.as_ref();
     if let Ok(relative) = path.strip_prefix("~") {
+        #[allow(deprecated)] // std::env::home_dir was re-enabled in Rust 1.87.
         if let Some(home) = std::env::home_dir() {
             return home.join(relative);
         }
@@ -25,13 +41,30 @@ fn file_name_from_path(path: &Path) -> Cow<'_, str> {
 /// Sort display paths by decreasing case-insensitive Jaro-Winkler filename
 /// similarity, preserving input order on ties. This does not filter results.
 ///
+/// For slices, arrays and other string collections, see [`similarity_sort_slice`].
+///
 /// ```
 /// use rust_search::similarity_sort;
 /// let mut paths = vec![String::from("zzz"), String::from("foo"), String::from("food")];
 /// similarity_sort(&mut paths, "foo");
 /// assert_eq!(paths, ["foo", "food", "zzz"]);
 /// ```
-pub fn similarity_sort<T: AsMut<[String]> + ?Sized>(vector: &mut T, input: &str) {
+// The concrete type lets callers infer Vec<String> from an earlier collect().
+#[allow(clippy::ptr_arg)]
+pub fn similarity_sort(vector: &mut Vec<String>, input: &str) {
+    similarity_sort_slice(vector, input);
+}
+
+/// Sort a string slice or array with the same ranking as [`similarity_sort`].
+///
+/// This accepts the generic arguments supported by `similarity_sort` in 2.2.0.
+///
+/// ```
+/// let mut names = ["lib.rs", "main.rs"].map(str::to_owned);
+/// rust_search::similarity_sort_slice(&mut names[..], "main.rs");
+/// assert_eq!(names[0], "main.rs");
+/// ```
+pub fn similarity_sort_slice<T: AsMut<[String]> + ?Sized>(vector: &mut T, input: &str) {
     similarity_sort_impl(vector.as_mut(), input);
 }
 

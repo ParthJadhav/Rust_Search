@@ -26,7 +26,7 @@ pub use filter::{FileSize, FilterExt, FilterFn};
 pub use error::SearchError;
 pub use ignore::DirEntry;
 pub use search::{CancellationToken, Search, SearchPaths, SearchResults, Walk};
-pub use utils::{similarity_sort, similarity_sort_paths};
+pub use utils::{similarity_sort, similarity_sort_paths, similarity_sort_slice};
 
 #[cfg(feature = "fuzzy")]
 mod snapshot;

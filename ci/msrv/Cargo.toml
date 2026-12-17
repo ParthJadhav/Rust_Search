@@ -1,0 +1,12 @@
+[package]
+name = "rust-search-msrv"
+version = "0.0.0"
+publish = false
+edition = "2021"
+rust-version = "1.68"
+
+[dependencies]
+rust_search = { path = "../.." }
+
+[features]
+fuzzy = ["rust_search/fuzzy"]

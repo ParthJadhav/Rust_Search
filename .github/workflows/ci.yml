@@ -36,6 +36,20 @@ jobs:
       - run: cargo test --all-features
       - run: cargo check --examples --all-features
 
+  compatibility:
+    name: Rust 1.68 consumer
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.68.2 --profile minimal
+      - name: Check default and fuzzy against compatible dependencies
+        working-directory: ci/msrv
+        env:
+          CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
+        run: |
+          cargo +1.68.2 run --locked
+          cargo +1.68.2 run --locked --features fuzzy
+
   quality:
     runs-on: ubuntu-latest
     steps:

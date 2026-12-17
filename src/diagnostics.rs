@@ -43,11 +43,24 @@ impl SearchBuilder {
         q.extra.clear();
         let matcher = Matcher::new(&q)?;
         let depth = relative.components().count();
-        if depth < q.min_depth || q.depth.is_some_and(|max| depth > max) {
+        if depth < q.min_depth || q.depth.map_or(false, |max| depth > max) {
             return Ok(Explanation::Depth);
         }
-        let mut builder = walker(&q);
-        let mut ignores = builder.build_matchers().remove(0);
+        // Walk only the path being diagnosed. This keeps the ignore rules
+        // identical to search, including on older versions of the walker.
+        let target = q.root.join(relative);
+        let check = target.clone();
+        let mut entries = walker(&q)
+            .max_depth(Some(depth))
+            .filter_entry(move |entry| check.starts_with(entry.path()))
+            .build();
+        // The root itself is never an ignored component.
+        if let Some(root) = entries.next() {
+            let root = root?;
+            if let Some(error) = root.error() {
+                return Err(error.clone().into());
+            }
+        }
         let mut part = PathBuf::new();
         for component in relative.components() {
             part.push(component);
@@ -67,22 +80,21 @@ impl SearchBuilder {
             if matcher.exclusions.excludes(&path, &part, metadata.is_dir()) {
                 return Ok(Explanation::Excluded(part));
             }
-            let (hit, error) = ignores.matched_with_errors(&part, metadata.is_dir());
-            if let Some(e) = error {
-                return Err(e.into());
-            }
-            if hit.is_ignore() {
+            let Some(entry) = entries.next().transpose()? else {
+                // A filesystem boundary can prevent a visit even when all
+                // ignores are disabled. Only recheck ambiguous misses.
+                if q.same_fs && !reachable_without_ignores(&q, &path, part.components().count())? {
+                    return Ok(Explanation::Unvisited);
+                }
                 return Ok(Explanation::Ignored(part));
+            };
+            if let Some(error) = entry.error() {
+                return Err(error.clone().into());
             }
-        }
-        let target = q.root.join(relative);
-        let check = target.clone();
-        builder
-            .max_depth(Some(depth))
-            .filter_entry(move |e| check.starts_with(e.path()));
-        for entry in builder.build() {
-            let entry = entry?;
-            if entry.path() == target {
+            if entry.path() != path {
+                return Ok(Explanation::Unvisited);
+            }
+            if path == target {
                 return Ok(if matcher.matches(&entry)? {
                     Explanation::Match
                 } else {
@@ -92,4 +104,23 @@ impl SearchBuilder {
         }
         Ok(Explanation::Unvisited)
     }
+}
+
+fn reachable_without_ignores(
+    query: &SearchBuilder,
+    path: &Path,
+    depth: usize,
+) -> Result<bool, SearchError> {
+    let check = path.to_owned();
+    let mut builder = walker(query);
+    builder
+        .standard_filters(false)
+        .max_depth(Some(depth))
+        .filter_entry(move |entry| check.starts_with(entry.path()));
+    for entry in builder.build() {
+        if entry?.path() == path {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }

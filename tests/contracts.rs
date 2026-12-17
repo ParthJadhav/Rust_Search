@@ -262,7 +262,7 @@ fn dropping_parallel_no_match_stops_visits() {
     let calls = Arc::new(AtomicUsize::new(0));
     let n = calls.clone();
     let (tx, rx) = mpsc::channel();
-    let (release, wait) = crossbeam_channel::bounded::<()>(0);
+    let (release, wait) = flume::bounded::<()>(0);
     let walk = Search::in_dir(d.path())
         .threads(2)
         .custom_filter(move |_| {
