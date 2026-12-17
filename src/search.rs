@@ -78,8 +78,11 @@ impl Default for SearchPaths {
 /// Native paths and errors. See [`SearchBuilder::build_results`].
 pub struct SearchResults(Result<Walk, Option<SearchError>>);
 impl SearchResults {
-    pub(crate) fn new(query: &SearchBuilder) -> Self {
-        Self(Walk::new(query, query.threads.unwrap_or(0)).map_err(Some))
+    pub(crate) fn new(query: &SearchBuilder, legacy: bool) -> Self {
+        // In the same-runner benchmark, both ignore and this crate slowed
+        // down substantially with concurrent allocation on musl.
+        let default_threads = usize::from(cfg!(all(target_os = "linux", target_env = "musl")));
+        Self(Walk::new(query, query.threads.unwrap_or(default_threads), legacy).map_err(Some))
     }
 }
 impl Iterator for SearchResults {
@@ -221,7 +224,23 @@ pub struct Walk {
 }
 
 impl Walk {
-    pub(crate) fn new(q: &SearchBuilder, threads: usize) -> Result<Self, SearchError> {
+    pub(crate) fn new(
+        q: &SearchBuilder,
+        threads: usize,
+        legacy: bool,
+    ) -> Result<Self, SearchError> {
+        Self::with_token(q, threads, legacy, CancellationToken::default())
+    }
+
+    pub(crate) fn with_token(
+        q: &SearchBuilder,
+        threads: usize,
+        legacy: bool,
+        stop: CancellationToken,
+    ) -> Result<Self, SearchError> {
+        if stop.is_cancelled() {
+            return Err(SearchError::Cancelled);
+        }
         if q.depth.is_some_and(|depth| depth < q.min_depth) {
             return Err(SearchError::InvalidOptions("min_depth exceeds depth"));
         }
@@ -238,21 +257,38 @@ impl Walk {
                 "use ./- to search a path named '-'",
             ));
         }
-        let matcher = Matcher::new(q)?;
+        let mut matcher = Matcher::new(q)?;
+        // Preserve directory-deny predicates in existing 2.x string searches.
+        // A rejected directory must not expose descendants to legacy callers.
+        let prune = if legacy && !q.filters.is_empty() {
+            matcher.pruned_directories = true;
+            Some(q.clone())
+        } else {
+            None
+        };
         let exclusions = Exclusions::new(q)?;
-        let stop = CancellationToken::default();
         let source = if q.limit == Some(0) {
             None
         } else {
             let mut builder = walker(q);
-            if !q.excludes.is_empty() || !q.excluded_dirs.is_empty() {
+            if prune.is_some() || !q.excludes.is_empty() || !q.excluded_dirs.is_empty() {
+                let cancel = stop.clone();
+                let now = matcher.now;
                 builder.filter_entry(move |entry| {
-                    entry.depth() == 0
-                        || !exclusions.excludes(
-                            entry.path(),
-                            relative(entry),
-                            entry.file_type().is_some_and(|t| t.is_dir()),
-                        )
+                    if cancel.is_cancelled() {
+                        return false;
+                    }
+                    if entry.depth() == 0 {
+                        return true;
+                    }
+                    let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
+                    if exclusions.excludes(entry.path(), relative(entry), is_dir) {
+                        return false;
+                    }
+                    !is_dir
+                        || prune.as_ref().is_none_or(|query| {
+                            crate::filter::matches_all(entry, query, now).unwrap_or(false)
+                        })
                 });
             }
             if threads == 1 {

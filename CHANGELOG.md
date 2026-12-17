@@ -14,8 +14,8 @@ Rust Search now supports lazy traversal, bounded parallel results and optional i
 
 ### Upgrading from 2.1
 
-- Existing string iterators retain mixed entry types. A call to `build` may return while work is still in progress. Consume the iterator before relying on filter side effects. Errors are skipped by `build` and `build_paths`.
+- Existing string iterators retain mixed entry types. Linux musl defaults to lazy traversal. On other targets a call to `build` may return while work is still in progress. Consume the iterator before relying on filter side effects. Errors are skipped by `build` and `build_paths`.
 - Existing name and extension expressions support regex syntax. Invalid syntax falls back to a literal. Strict mode checks the entire name or stem. Use `name_contains`, `name_exact` and `extensions` for literal user input. Use `name_regex` and `walk` to reject malformed patterns.
 - Unfiltered searches can now return names with only punctuation. Overlapping roots suppress repeated matching paths. Limits count successful unique matches.
-- Filters now select results independently of directory traversal. If a custom filter was used to prune directories in 2.1, migrate to `exclude_dir`, `exclude_dirs` or `exclude_glob` before upgrading. A filter rejecting a parent no longer prevents visiting descendants.
+- The legacy untyped `build()` retains directory pruning by predicates. Native iterators and explicit entry types use result-only filters. Move directory restrictions to `exclude_dirs` or `exclude_glob` before migrating to those APIs.
 - Similarity sorting computes each score once and preserves ties. `similarity_sort_paths` accepts native paths.

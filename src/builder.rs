@@ -98,7 +98,7 @@ impl SearchBuilder {
     /// # Errors
     /// Returns invalid patterns, invalid depth ranges and worker startup failures.
     pub fn walk(&self) -> Result<Walk, SearchError> {
-        Walk::new(self, self.threads.unwrap_or(1))
+        Walk::new(self, self.threads.unwrap_or(1), false)
     }
 
     /// Collect and sort by native path in ascending order.
@@ -117,9 +117,11 @@ impl SearchBuilder {
 
     /// Stream display strings, skipping errors and replacing invalid UTF-8.
     /// Like [`Self::build_paths`] and [`Self::build_results`], defaults to a
-    /// parallel walk. Use [`Self::walk`] for native entries and diagnostics.
+    /// parallel walk except on Linux musl, where the default is lazy.
+    /// With no explicit entry type, 2.x filters also prune child directories.
+    /// Use [`Self::walk`] for native entries and result-only filters.
     pub fn build(&self) -> Search {
-        Search(self.build_paths())
+        Search(SearchPaths(SearchResults::new(self, self.target.is_none())))
     }
 
     /// Stream native paths, skipping errors including invalid query patterns.
@@ -129,7 +131,7 @@ impl SearchBuilder {
 
     /// Stream native paths and errors. Setup failures are the first and only item.
     pub fn build_results(&self) -> SearchResults {
-        SearchResults::new(self)
+        SearchResults::new(self, false)
     }
 
     /// Replace the primary root. A leading standalone `~` expands to the home directory.
@@ -224,22 +226,25 @@ impl SearchBuilder {
         self
     }
 
-    /// Keep regular files only.
-    pub const fn files(mut self) -> Self {
-        self.target = Some(SearchTarget::Files);
+    /// Choose the entry kind programmatically.
+    pub const fn target(mut self, target: SearchTarget) -> Self {
+        self.target = Some(target);
         self
+    }
+
+    /// Keep regular files only.
+    pub const fn files(self) -> Self {
+        self.target(SearchTarget::Files)
     }
 
     /// Keep child directories only.
-    pub const fn directories(mut self) -> Self {
-        self.target = Some(SearchTarget::Directories);
-        self
+    pub const fn directories(self) -> Self {
+        self.target(SearchTarget::Directories)
     }
 
     /// Keep files, symbolic links and child directories.
-    pub const fn files_and_directories(mut self) -> Self {
-        self.target = Some(SearchTarget::FilesAndDirectories);
-        self
+    pub const fn files_and_directories(self) -> Self {
+        self.target(SearchTarget::FilesAndDirectories)
     }
 
     /// Maximum depth, with the root at zero and immediate children at one.
@@ -278,7 +283,7 @@ impl SearchBuilder {
         self
     }
 
-    /// Keep entries that satisfy this predicate. A false result never prunes descendants.
+    /// Keep entries that satisfy this predicate. The legacy untyped [`Self::build`] also prunes rejected directories.
     pub fn custom_filter<F>(self, f: F) -> Self
     where
         F: Fn(&DirEntry) -> bool + Send + Sync + 'static,

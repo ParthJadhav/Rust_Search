@@ -68,7 +68,7 @@ files.refresh()?; // explicit rescan after filesystem changes
 # Ok::<(), rust_search::SearchError>(())
 ```
 
-Use `limit(5)` for **any five** paths. Use `top_k(query, 5)` for the **best five**. Snapshots reject a traversal limit. Ranking uses [Nucleo](https://docs.rs/nucleo-matcher/) on relative paths with a preference for exact filenames and stems. A failed refresh leaves the previous snapshot intact. There is no file watcher or persistent cache.
+Use `limit(5)` for **any five** paths. Use `top_k(query, 5)` for the **best five**. Snapshots reject a traversal limit. Ranking uses [Nucleo](https://docs.rs/nucleo-matcher/) on relative paths with a preference for exact filenames and stems. A failed refresh leaves the previous snapshot intact. There is no file watcher or persistent cache. For background work, pass a fresh `CancellationToken` to `snapshot_cancellable`, `refresh_cancellable` or `top_k_cancellable` and cancel it from the UI.
 
 ## Why is a file missing?
 
@@ -108,7 +108,7 @@ for result in entries {
 - One thread walks lazily. Zero uses the walker's automatic parallelism. Explicit parallel counts range from 2 to 256. Parallel output is unordered and queues at most 256 results, in addition to traversal state and in-flight work.
 - Dropping the iterator signals parallel workers to stop. Active I/O and callbacks may finish. Calling `cancel()` on the handle stops consumption with a cancellation error. It cannot interrupt a blocking system call.
 - Multiple roots deduplicate matching absolute path spellings and use memory proportional to distinct hits. Symlink aliases and hard links can remain separate. Sorting and snapshots collect paths in memory.
-- `walk()?` validates the query. Each item can report traversal, ignore-file, metadata or filter errors. Propagate errors with `?` when partial results are unacceptable. Displaying a path as text can lose information, so keep the native path for opening files.
+- `walk()?` validates the query. Each item can report traversal, ignore-file, metadata or filter errors. Propagate errors with `?` when partial results are unacceptable. Name regexes, literal name filters and fuzzy ranking use lossy text for non-UTF-8 names. Keep the native path for opening files and use a custom predicate for byte-exact matching.
 
 ## Coming from another API
 
@@ -123,7 +123,9 @@ These recipes express the same intent. Defaults differ across tools, especially 
 
 ### Existing 2.x callers
 
-`SearchBuilder::default()` retains mixed entry types, including matching roots. `search_input` and `ext` retain regex support, including `ext("(js|ts)")`. Invalid legacy syntax falls back to literal text. Use explicit literal methods for user input. `build()` and `build_paths()` skip errors. Use `build_results()` for fallible paths. These three methods default to parallel traversal.
+`SearchBuilder::default()` retains mixed entry types, including matching roots. `search_input` and `ext` retain regex support, including `ext("(js|ts)")`. Invalid legacy syntax falls back to literal text. Use explicit literal methods for user input. `build()` and `build_paths()` skip errors. Use `build_results()` for fallible paths. These three methods default to parallel traversal except on Linux musl, where they use a lazy walk. Set `.threads(0)` to opt in to automatic parallelism there.
+
+**Migrating a directory blacklist?** With the legacy `SearchBuilder::default().build()` and no explicit entry type, predicates also prune rejected child directories. With `Search::in_dir`, explicit entry types or native iterators, predicates select results only. Move any directory restrictions to `exclude_dirs` or `exclude_glob` before switching.
 
 ```rust
 use rust_search::SearchBuilder;

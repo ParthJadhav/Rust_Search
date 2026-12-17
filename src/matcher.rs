@@ -58,7 +58,8 @@ pub struct Matcher {
     name: Option<Regex>,
     extension: Option<Regex>,
     includes: GlobSet,
-    now: SystemTime,
+    pub(crate) now: SystemTime,
+    pub(crate) pruned_directories: bool,
 }
 
 impl Matcher {
@@ -93,6 +94,7 @@ impl Matcher {
             extension,
             includes: globs(&q.includes, q.insensitive)?,
             now: SystemTime::now(),
+            pruned_directories: false,
         })
     }
 
@@ -153,6 +155,9 @@ impl Matcher {
         }
         if !self.includes.is_empty() && !self.includes.is_match(relative(entry)) {
             return Ok(false);
+        }
+        if self.pruned_directories && kind.is_dir() && entry.depth() > 0 {
+            return Ok(true);
         }
         filter::matches_all(entry, q, self.now)
     }

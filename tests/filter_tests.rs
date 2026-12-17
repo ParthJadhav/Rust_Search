@@ -91,6 +91,7 @@ fn custom_filter_works() {
     // Filter to only include files (not directories)
     let results: Vec<String> = SearchBuilder::default()
         .location(fixtures_path())
+        .files()
         .custom_filter(|dir| dir.metadata().map(|m| m.is_file()).unwrap_or(false))
         .build()
         .collect();
@@ -102,6 +103,7 @@ fn custom_filter_can_capture_environment() {
     let expected_file = String::from("nested.rs");
     let results: Vec<String> = SearchBuilder::default()
         .location(fixtures_path())
+        .files()
         .custom_filter(move |dir| {
             dir.path()
                 .file_name()
@@ -124,6 +126,7 @@ fn custom_filter_does_not_prune_directories() {
     let results: Vec<String> = SearchBuilder::default()
         .location(fixtures_path())
         .search_input("deep_file")
+        .files()
         .custom_filter(|dir| dir.metadata().map(|m| m.is_file()).unwrap_or(false))
         .build()
         .collect();

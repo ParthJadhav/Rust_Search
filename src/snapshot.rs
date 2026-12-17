@@ -28,13 +28,26 @@ impl SearchBuilder {
     /// Fails on the first search error or if `limit` is set. Truncating the
     /// walk first would let a good match disappear before ranking.
     pub fn snapshot(&self) -> Result<Snapshot, SearchError> {
+        self.snapshot_cancellable(&CancellationToken::default())
+    }
+
+    /// As [`Self::snapshot`], with cooperative cancellation during scanning.
+    /// Use a fresh token for each scan.
+    ///
+    /// # Errors
+    /// Returns a search error or [`SearchError::Cancelled`] instead of a partial index.
+    pub fn snapshot_cancellable(&self, token: &CancellationToken) -> Result<Snapshot, SearchError> {
         if self.limit.is_some() {
             return Err(SearchError::InvalidOptions(
                 "remove limit before building a snapshot and pass k to top_k",
             ));
         }
-        let rows = self
-            .sorted_paths()?
+        let walk = crate::Walk::with_token(self, self.threads.unwrap_or(1), false, token.clone())?;
+        let mut paths = walk
+            .map(|entry| entry.map(crate::DirEntry::into_path))
+            .collect::<Result<Vec<_>, _>>()?;
+        paths.sort_unstable();
+        let rows = paths
             .into_iter()
             .map(|path| {
                 // Root order, rather than parallel arrival order, determines the
@@ -50,6 +63,9 @@ impl SearchBuilder {
                 Candidate { path, text }
             })
             .collect();
+        if token.is_cancelled() {
+            return Err(SearchError::Cancelled);
+        }
         Ok(Snapshot {
             query: self.clone(),
             rows,
@@ -72,7 +88,15 @@ impl Snapshot {
     /// # Errors
     /// Returns the first failure from [`SearchBuilder::snapshot`].
     pub fn refresh(&mut self) -> Result<(), SearchError> {
-        *self = self.query.snapshot()?;
+        self.refresh_cancellable(&CancellationToken::default())
+    }
+
+    /// Refresh using a fresh cancellation token. Failure keeps the old snapshot.
+    ///
+    /// # Errors
+    /// Returns the first failure from [`SearchBuilder::snapshot_cancellable`].
+    pub fn refresh_cancellable(&mut self, token: &CancellationToken) -> Result<(), SearchError> {
+        *self = self.query.snapshot_cancellable(token)?;
         Ok(())
     }
 

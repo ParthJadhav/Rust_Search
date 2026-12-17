@@ -343,6 +343,11 @@ fn snapshot_rank_edit_cancel_refresh() {
     ));
     fs::write(d.path().join("new.rs"), "").unwrap();
     assert!(index.top_k("new", 1).is_empty());
+    assert!(matches!(
+        index.refresh_cancellable(&token),
+        Err(SearchError::Cancelled)
+    ));
+    assert_eq!(index.len(), 8);
     index.refresh().unwrap();
     assert_eq!(index.len(), 9);
     drop(d);
@@ -392,4 +397,28 @@ fn stalled_consumers_do_not_queue_the_whole_tree() {
         rx.recv_timeout(Duration::from_secs(5)),
         Err(mpsc::RecvTimeoutError::Disconnected)
     ));
+}
+
+#[test]
+fn legacy_directory_deny_rules_still_protect_descendants() {
+    let d = tree(&[".ssh/key", "dist/nested/bundle", "src/main.rs"]);
+    for n in [1, 2] {
+        let q = SearchBuilder::default()
+            .location(d.path())
+            .hidden()
+            .threads(n)
+            .custom_filter(|entry| entry.file_name() != ".ssh" && entry.file_name() != "dist");
+        let paths = q.clone().build().collect::<Vec<_>>();
+        assert!(paths.iter().any(|p| p.ends_with("main.rs")));
+        assert!(!paths
+            .iter()
+            .any(|p| p.ends_with("key") || p.ends_with("bundle")));
+        assert_eq!(
+            q.files()
+                .exclude_dirs([".ssh", "dist"])
+                .sorted_paths()
+                .unwrap(),
+            [d.path().join("src/main.rs")]
+        );
+    }
 }

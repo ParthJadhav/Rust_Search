@@ -33,3 +33,9 @@ RUNS=7 sh benchmarks/compare.sh
 ```
 
 Requires Python 3, Cargo, hyperfine, fd (or fdfind), ripgrep and find. The script creates 50,000 files, compares the 5,000 matching paths byte for byte after sorting and then times each command including startup and printing with output redirected. It writes the table to `target/search-comparison.md`. This measures a CLI workload. It does not benchmark embedding a library.
+
+### Linux musl
+
+In the [same-runner comparison](https://github.com/ParthJadhav/Rust_Search/actions/runs/50005495650/job/154141864315) with 100,000 files, the GNU build took 44.2 ms lazily and 20.0 ms in parallel. On musl it took 47.8 ms lazily and 79.3 ms in parallel. The direct parallel ignore baseline also slowed down on musl. This comparison does not isolate the cause or reproduce every workload in [issue 34](https://github.com/ParthJadhav/Rust_Search/issues/34).
+
+The convenience iterators default to lazy traversal on Linux musl. Use `threads(0)` or an explicit worker count to measure parallel traversal for your workload. The `walk` method defaults to lazy traversal everywhere.
