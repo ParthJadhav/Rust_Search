@@ -565,3 +565,51 @@ fn exclusion_globs_apply_to_explicit_file_roots() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn symlinked_directory_roots_are_omitted_from_explicit_searches() {
+    use std::os::unix::fs::symlink;
+    let d = tree(&["real/file", "real/sub/nested"]);
+    let root = d.path().join("link");
+    symlink(d.path().join("real"), &root).unwrap();
+    symlink(d.path().join("real/sub"), root.join("alias")).unwrap();
+    let file = d.path().join("file-link");
+    symlink(d.path().join("real/file"), &file).unwrap();
+
+    for threads in [1, 2] {
+        let q = Search::in_dir(&root)
+            .files_and_directories()
+            .threads(threads);
+        assert_eq!(
+            q.sorted_paths().unwrap(),
+            ["alias", "file", "sub", "sub/nested"].map(|name| root.join(name))
+        );
+        let first = q.clone().limit(1).walk().unwrap();
+        let first = first.map(|e| e.unwrap().into_path()).collect::<Vec<_>>();
+        assert_eq!(first.len(), 1);
+        assert_ne!(first[0], root);
+        #[cfg(feature = "fuzzy")]
+        {
+            let snapshot = q.snapshot().unwrap();
+            assert_eq!(snapshot.len(), 4);
+            assert!(!snapshot.top_k("", 5).contains(&root.as_path()));
+        }
+
+        // Links to files and untyped searches keep their roots.
+        assert_eq!(
+            Search::in_dir(&file)
+                .files_and_directories()
+                .threads(threads)
+                .sorted_paths()
+                .unwrap(),
+            std::slice::from_ref(&file)
+        );
+        assert!(SearchBuilder::default()
+            .location(&root)
+            .threads(threads)
+            .sorted_paths()
+            .unwrap()
+            .contains(&root));
+    }
+}

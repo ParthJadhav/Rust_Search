@@ -105,8 +105,12 @@ impl Matcher {
         let Some(kind) = entry.file_type() else {
             return Ok(false);
         };
+        // The serial walker reports a symlinked directory root as a symlink. The
+        // parallel one reports it as a directory. Omit the root in both cases.
         if entry.depth() < q.min_depth
-            || (kind.is_dir() && entry.depth() == 0 && q.target.is_some())
+            || (entry.depth() == 0
+                && q.target.is_some()
+                && (kind.is_dir() || (kind.is_symlink() && entry.path().is_dir())))
         {
             return Ok(false);
         }
