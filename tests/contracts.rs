@@ -224,6 +224,46 @@ fn why_is_a_file_missing() {
 }
 
 #[test]
+fn explain_does_not_blame_ignore_rules_for_different_case() {
+    let d = tree(&["README.md", "src/lib.rs"]);
+    let root = d.path();
+    let ignores_case = root.join("readme.md").exists();
+    for same_fs in [false, true] {
+        let q = Search::in_dir(root).same_file_system(same_fs);
+        assert_eq!(q.explain("README.md").unwrap(), Explanation::Match);
+        for path in ["readme.md", "SRC/lib.rs"] {
+            let result = q.explain(path);
+            if ignores_case {
+                assert_eq!(result.unwrap(), Explanation::Unvisited);
+            } else {
+                assert!(matches!(result, Err(SearchError::Metadata { .. })));
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn explain_ignored_path_beside_hidden_broken_symlinks() {
+    let d = tree(&["out/x.rs"]);
+    let root = d.path();
+    fs::write(root.join(".ignore"), "out/\n").unwrap();
+    // Directory order varies, so use enough links for one to come before `out`.
+    for i in 0..10 {
+        std::os::unix::fs::symlink("missing", root.join(format!(".broken{i}"))).unwrap();
+    }
+    for same_fs in [false, true] {
+        let q = Search::in_dir(root)
+            .follow_links(true)
+            .same_file_system(same_fs);
+        assert_eq!(
+            q.explain("out/x.rs").unwrap(),
+            Explanation::Ignored("out".into())
+        );
+    }
+}
+
+#[test]
 fn lazy_limit_and_error_accounting() {
     let d = tree(&["one", "two", "three"]);
     let count = Arc::new(AtomicUsize::new(0));
