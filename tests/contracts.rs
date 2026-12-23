@@ -423,6 +423,34 @@ fn legacy_directory_deny_rules_still_protect_descendants() {
     }
 }
 
+// Opening a directory to backdate it only works on Unix.
+#[cfg(unix)]
+#[test]
+fn modified_within_searches_old_directories_with_and_without_filters() {
+    let d = tree(&["old/fresh.txt", "new/other.txt"]);
+    let old = d.path().join("old");
+    fs::File::open(&old)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(86_400))
+        .unwrap();
+    for threads in [1, 2] {
+        let recent = SearchBuilder::default()
+            .location(d.path())
+            .modified_within(Duration::from_secs(3600))
+            .threads(threads);
+        let results = |q: &SearchBuilder| {
+            let mut paths = q.build().map(std::path::PathBuf::from).collect::<Vec<_>>();
+            paths.sort_unstable();
+            paths
+        };
+        let plain = results(&recent);
+        assert!(plain.contains(&old.join("fresh.txt")));
+        assert!(plain.contains(&d.path().join("new")));
+        assert!(!plain.contains(&old));
+        assert_eq!(results(&recent.custom_filter(|_| true)), plain);
+    }
+}
+
 #[cfg(feature = "fuzzy")]
 #[test]
 fn snapshot_uses_first_containing_root_for_mixed_path_spellings() {

@@ -167,7 +167,11 @@ impl Matcher {
             return Ok(false);
         }
         if self.pruned_directories && kind.is_dir() && entry.depth() > 0 {
-            return Ok(true);
+            // Pruning already applied every filter except the age limit.
+            return match q.recent {
+                Some(age) => filter::is_recent(entry, &entry.metadata()?, age, self.now),
+                None => Ok(true),
+            };
         }
         filter::matches_all(entry, q, self.now)
     }

@@ -286,6 +286,7 @@ impl SearchBuilder {
     }
 
     /// Match modification times in the inclusive interval ending at traversal start.
+    /// Older directories are still searched for recent entries.
     pub const fn modified_within(mut self, age: Duration) -> Self {
         self.recent = Some(age);
         self
