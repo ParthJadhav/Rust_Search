@@ -471,6 +471,30 @@ fn snapshot_uses_first_containing_root_for_mixed_path_spellings() {
     }
 }
 
+#[cfg(feature = "fuzzy")]
+#[test]
+fn snapshot_keeps_sibling_root_reached_through_parent_dir_separate() {
+    // The second root lexically starts with the first one, but leaves it again.
+    let first = std::env::current_dir()
+        .unwrap()
+        .join("tests/fixtures/subdir");
+    let sibling = Path::new("tests/fixtures/subdir/../vendor_pkg");
+    let file = sibling.join("ignored.rs");
+    for threads in [1, 2] {
+        // The sibling as a directory root, then as an explicit file root.
+        for second in [sibling, file.as_path()] {
+            let snapshot = Search::in_dir(&first)
+                .also_in(second)
+                .threads(threads)
+                .snapshot()
+                .unwrap();
+            assert!(snapshot.top_k("vendor", 5).is_empty());
+            assert_eq!(snapshot.top_k("ignored", 5), [file.as_path()]);
+            assert_eq!(snapshot.top_k("nested", 5), [first.join("nested.rs")]);
+        }
+    }
+}
+
 #[test]
 fn exclusion_globs_apply_to_explicit_file_roots() {
     let dir = tree(&["secret.txt", "also.TXT", "visible.rs", "folder.txt/keep.rs"]);
