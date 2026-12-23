@@ -1,6 +1,12 @@
 use super::SearchBuilder;
 use ignore::DirEntry;
-use std::{cmp::Ordering, panic::AssertUnwindSafe, sync::Arc, time::SystemTime};
+use std::{
+    cmp::Ordering,
+    fs::Metadata,
+    panic::AssertUnwindSafe,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 /// Custom filter fn to expose the dir entry directly.
 ///
@@ -41,6 +47,27 @@ impl FilterType {
     }
 }
 
+fn timestamp(
+    entry: &DirEntry,
+    result: std::io::Result<SystemTime>,
+) -> Result<SystemTime, crate::SearchError> {
+    result.map_err(|source| crate::SearchError::Metadata {
+        path: entry.path().to_owned(),
+        source,
+    })
+}
+
+pub fn is_recent(
+    entry: &DirEntry,
+    metadata: &Metadata,
+    age: Duration,
+    now: SystemTime,
+) -> Result<bool, crate::SearchError> {
+    Ok(now
+        .duration_since(timestamp(entry, metadata.modified())?)
+        .map_or(false, |elapsed| elapsed <= age))
+}
+
 // Metadata is fetched at most once, and only after cheap name/type checks.
 pub fn matches_all(
     entry: &DirEntry,
@@ -55,21 +82,12 @@ pub fn matches_all(
         || query.recent.is_some()
         || filters.iter().any(|f| !matches!(f, FilterType::Custom(_)));
     let metadata = needs_meta.then(|| entry.metadata()).transpose()?;
-    let timestamp = |result: std::io::Result<SystemTime>| {
-        result.map_err(|source| crate::SearchError::Metadata {
-            path: entry.path().to_owned(),
-            source,
-        })
-    };
     if let Some(m) = &metadata {
         if size.map_or(false, |n| m.len() > n) {
             return Ok(false);
         }
         if let Some(age) = query.recent {
-            if !now
-                .duration_since(timestamp(m.modified())?)
-                .map_or(false, |elapsed| elapsed <= age)
-            {
+            if !is_recent(entry, m, age, now)? {
                 return Ok(false);
             }
         }
@@ -77,8 +95,12 @@ pub fn matches_all(
     for filter in filters {
         let keep = match (filter, metadata.as_ref()) {
             (FilterType::Custom(f), _) => f.apply(entry)?,
-            (FilterType::Created(order, t), Some(m)) => timestamp(m.created())?.cmp(t) == *order,
-            (FilterType::Modified(order, t), Some(m)) => timestamp(m.modified())?.cmp(t) == *order,
+            (FilterType::Created(order, t), Some(m)) => {
+                timestamp(entry, m.created())?.cmp(t) == *order
+            }
+            (FilterType::Modified(order, t), Some(m)) => {
+                timestamp(entry, m.modified())?.cmp(t) == *order
+            }
             (FilterType::FileSize(order, n), Some(m)) => m.len().cmp(n) == *order,
             _ => unreachable!("metadata filters require metadata"),
         };

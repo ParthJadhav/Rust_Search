@@ -260,7 +260,11 @@ impl Walk {
         // A rejected directory must not expose descendants to legacy callers.
         let prune = if legacy && !q.filters.is_empty() {
             matcher.pruned_directories = true;
-            Some(q.clone())
+            let mut query = q.clone();
+            // Editing a file leaves its directory's modification time alone, so
+            // an old directory can hold recent files. Matcher checks the age.
+            query.recent = None;
+            Some(query)
         } else {
             None
         };
