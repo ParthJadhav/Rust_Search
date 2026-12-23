@@ -6,7 +6,7 @@ use nucleo_matcher::{
 use std::{
     cmp::Reverse,
     collections::BinaryHeap,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 struct Candidate {
@@ -33,6 +33,10 @@ impl Candidate {
             let Ok(suffix) = key.strip_prefix(prefix) else {
                 continue;
             };
+            // `/a/../b` starts with `/a` lexically but is not inside it.
+            if suffix.components().any(|part| part == Component::ParentDir) {
+                continue;
+            }
             if suffix.as_os_str().is_empty() {
                 // Explicit file root, possibly also found under a parent.
                 path = root.to_path_buf();
