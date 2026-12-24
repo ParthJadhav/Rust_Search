@@ -118,8 +118,9 @@ impl SearchBuilder {
     /// Stream display strings, skipping errors and replacing invalid UTF-8.
     /// Like [`Self::build_paths`] and [`Self::build_results`], defaults to a
     /// parallel walk except on Linux musl, where the default is lazy.
-    /// With no explicit entry type, 2.x filters also prune child directories.
-    /// Use [`Self::walk`] for native entries and result-only filters.
+    /// With no explicit entry type, a child directory rejected by a custom
+    /// predicate is not searched. Size and date filters only check results, at
+    /// every depth. Use [`Self::walk`] for native entries and result-only predicates.
     pub fn build(&self) -> Search {
         Search(SearchPaths(SearchResults::new(self, self.target.is_none())))
     }

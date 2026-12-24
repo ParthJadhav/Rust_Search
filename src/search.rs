@@ -1,4 +1,5 @@
 use crate::{
+    filter::{matches_all, FilterType},
     matcher::{relative, Matcher},
     SearchBuilder, SearchError,
 };
@@ -258,11 +259,13 @@ impl Walk {
         let mut matcher = Matcher::new(q)?;
         // Preserve directory-deny predicates in existing 2.x string searches.
         // A rejected directory must not expose descendants to legacy callers.
-        let prune = if legacy && !q.filters.is_empty() {
+        let is_custom = |filter: &FilterType| matches!(filter, FilterType::Custom(_));
+        let prune = if legacy && q.filters.iter().any(is_custom) {
             matcher.pruned_directories = true;
             let mut query = q.clone();
-            // Editing a file leaves its directory's modification time alone, so
-            // an old directory can hold recent files. Matcher checks the age.
+            // A directory's own size and dates say nothing about the files
+            // inside it. Matcher applies those filters to the results.
+            query.filters.retain(is_custom);
             query.recent = None;
             Some(query)
         } else {
@@ -288,7 +291,7 @@ impl Walk {
                         return false;
                     }
                     prune.as_ref().map_or(true, |query| {
-                        crate::filter::matches_all(entry, query, now).unwrap_or(false)
+                        matches_all(entry, query, now, false).unwrap_or(false)
                     })
                 });
             }

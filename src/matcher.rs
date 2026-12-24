@@ -170,14 +170,9 @@ impl Matcher {
         if !self.includes.is_empty() && !self.includes.is_match(relative(entry)) {
             return Ok(false);
         }
-        if self.pruned_directories && kind.is_dir() && entry.depth() > 0 {
-            // Pruning already applied every filter except the age limit.
-            return match q.recent {
-                Some(age) => filter::is_recent(entry, &entry.metadata()?, age, self.now),
-                None => Ok(true),
-            };
-        }
-        filter::matches_all(entry, q, self.now)
+        // Pruning already ran the custom predicates on child directories.
+        let skip_custom = self.pruned_directories && kind.is_dir() && entry.depth() > 0;
+        filter::matches_all(entry, q, self.now, skip_custom)
     }
 }
 
