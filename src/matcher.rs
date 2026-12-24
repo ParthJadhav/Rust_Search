@@ -2,7 +2,7 @@ use crate::{builder::Name, filter, SearchBuilder, SearchError, SearchTarget};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use ignore::DirEntry;
 use regex::{Regex, RegexBuilder};
-use std::{path::Path, sync::Arc, time::SystemTime};
+use std::{ffi::OsStr, path::Path, sync::Arc, time::SystemTime};
 
 /// Strip exactly the components below the root that produced this entry.
 /// Choosing a root by prefix is ambiguous when roots overlap.
@@ -57,6 +57,8 @@ pub struct Matcher {
     query: SearchBuilder,
     name: Option<Regex>,
     extension: Option<Regex>,
+    /// One per multi-part extension such as `tar.gz`, capturing the stem.
+    endings: Vec<Regex>,
     includes: GlobSet,
     pub(crate) exclusions: Arc<Exclusions>,
     pub(crate) now: SystemTime,
@@ -89,10 +91,20 @@ impl Matcher {
         } else {
             None
         };
+        let endings = q
+            .extensions
+            .iter()
+            .filter(|s| s.contains('.'))
+            .map(|s| {
+                let pattern = format!(r"(?s)(.+)\.{}", regex::escape(s));
+                expression(&pattern, q.insensitive, true, false)
+            })
+            .collect::<Result<_, _>>()?;
         Ok(Self {
             query: q.clone(),
             name,
             extension,
+            endings,
             includes: globs(&q.includes, q.insensitive)?,
             exclusions: Arc::new(Exclusions::new(q)?),
             now: SystemTime::now(),
@@ -134,29 +146,35 @@ impl Matcher {
             return Ok(false);
         }
         let ext = self.extension.is_some() || !q.extensions.is_empty();
-        if let Some(re) = &self.extension {
-            if !path
-                .extension()
-                .map_or(false, |s| re.is_match(&s.to_string_lossy()))
-            {
-                return Ok(false);
-            }
-        } else if ext
-            && !path
-                .extension()
-                .map_or(false, |s| q.extensions.iter().any(|e| s == e.as_str()))
-        {
+        let single = path.extension().map_or(false, |s| {
+            self.extension.as_ref().map_or_else(
+                || q.extensions.iter().any(|e| s == e.as_str()),
+                |re| re.is_match(&s.to_string_lossy()),
+            )
+        });
+        let file_name = path.file_name().map(OsStr::to_string_lossy);
+        let stems: Vec<&str> = self
+            .endings
+            .iter()
+            .filter_map(|re| re.captures(file_name.as_deref()?)?.get(1))
+            .map(|stem| stem.as_str())
+            .collect();
+        if ext && !single && stems.is_empty() {
             return Ok(false);
         }
         if let Some(re) = &self.name {
             let legacy = matches!(q.name, Some(Name::Legacy(_)));
             let stem = ext && (legacy || (q.strict && matches!(q.name, Some(Name::Literal(_)))));
-            let candidate = if stem {
-                path.file_stem()
+            let name_matches = if stem {
+                // Each ending that matched leaves its own stem.
+                stems.iter().any(|s| re.is_match(s))
+                    || (single
+                        && path
+                            .file_stem()
+                            .map_or(false, |s| re.is_match(&s.to_string_lossy())))
             } else {
-                path.file_name()
+                file_name.as_deref().map_or(false, |s| re.is_match(s))
             };
-            let name_matches = candidate.map_or(false, |s| re.is_match(&s.to_string_lossy()));
             let stem_matches = legacy
                 && q.strict
                 && !ext

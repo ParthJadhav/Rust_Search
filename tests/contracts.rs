@@ -143,6 +143,77 @@ fn literals_patterns_and_failures() {
 }
 
 #[test]
+fn multi_part_extensions_match_the_end_of_the_filename() {
+    let d = tree(&[
+        ".tar.gz",
+        "UPPER.TAR.GZ",
+        "app.test.ts",
+        "backup.tar.gz",
+        "backup.tar.gz.bak",
+        "backup.tarxgz",
+        "footar.gz",
+        "plain.gz",
+        "tar.gz",
+        "types.d.ts",
+        "v1.2.tar.gz",
+    ]);
+    let root = d.path();
+    let q = Search::in_dir(root).hidden();
+    for value in ["tar.gz", ".tar.gz"] {
+        assert_eq!(
+            paths(&q.clone().extensions([value]), root),
+            ["backup.tar.gz", "v1.2.tar.gz"]
+        );
+    }
+    assert_eq!(
+        paths(&q.clone().extensions(["Tar.gz"]).ignore_case(), root),
+        ["UPPER.TAR.GZ", "backup.tar.gz", "v1.2.tar.gz"]
+    );
+    assert_eq!(
+        paths(&q.clone().extensions(["d.ts", "test.ts", "bak"]), root),
+        ["app.test.ts", "backup.tar.gz.bak", "types.d.ts"]
+    );
+    // Other name filters still see the complete filename.
+    assert_eq!(
+        paths(&q.clone().name_contains("s.d.t").extensions(["d.ts"]), root),
+        ["types.d.ts"]
+    );
+    // Single endings and the legacy expression keep comparing the last suffix.
+    assert_eq!(
+        paths(&q.clone().extensions(["ts"]), root),
+        ["app.test.ts", "types.d.ts"]
+    );
+    assert!(paths(&q.ext("d.ts"), root).is_empty());
+}
+
+#[test]
+fn exact_names_exclude_the_whole_multi_part_extension() {
+    let d = tree(&["types.d.ts", "types.ts", "other.d.ts"]);
+    let root = d.path();
+    let q = Search::in_dir(root);
+    let exact = |name: &str, extensions: &[&str]| {
+        paths(
+            &q.clone()
+                .name_exact(name)
+                .extensions(extensions.iter().copied()),
+            root,
+        )
+    };
+    assert_eq!(exact("types", &["d.ts"]), ["types.d.ts"]);
+    assert!(exact("types.d", &["d.ts"]).is_empty());
+    assert_eq!(exact("types", &["ts"]), ["types.ts"]);
+    assert_eq!(exact("types.d", &["ts"]), ["types.d.ts"]);
+    // Every ending that matches offers its own stem, in any order.
+    for both in [["ts", "d.ts"], ["d.ts", "ts"]] {
+        assert_eq!(exact("types", &both), ["types.d.ts", "types.ts"]);
+        assert_eq!(exact("types.d", &both), ["types.d.ts"]);
+    }
+    let folded = q.clone().name_exact("TYPES").extensions(["D.TS"]);
+    assert!(paths(&folded, root).is_empty());
+    assert_eq!(paths(&folded.ignore_case(), root), ["types.d.ts"]);
+}
+
+#[test]
 fn glob_relative_to_each_root_and_overlapping_paths() {
     let d = tree(&[
         "source/one.rs",
