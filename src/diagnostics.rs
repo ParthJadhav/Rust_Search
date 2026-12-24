@@ -17,7 +17,8 @@ pub enum Explanation {
     Symlink(PathBuf),
     /// Rejected by entry type, name, include globs or a result filter.
     Filtered,
-    /// The walker did not visit this entry, for example at a filesystem boundary.
+    /// The walker did not visit this entry, for example at a filesystem boundary
+    /// or when the path is spelled with different case from the one on disk.
     Unvisited,
 }
 
@@ -81,9 +82,10 @@ impl SearchBuilder {
                 return Ok(Explanation::Excluded(part));
             }
             let Some(entry) = entries.next().transpose()? else {
-                // A filesystem boundary can prevent a visit even when all
-                // ignores are disabled. Only recheck ambiguous misses.
-                if q.same_fs && !reachable_without_ignores(&q, &path, part.components().count())? {
+                // A filesystem boundary, or a path spelled with different case
+                // from the one on disk, can prevent a visit even when all
+                // ignores are disabled.
+                if !reachable_without_ignores(&q, &path, part.components().count()) {
                     return Ok(Explanation::Unvisited);
                 }
                 return Ok(Explanation::Ignored(part));
@@ -106,21 +108,14 @@ impl SearchBuilder {
     }
 }
 
-fn reachable_without_ignores(
-    query: &SearchBuilder,
-    path: &Path,
-    depth: usize,
-) -> Result<bool, SearchError> {
+fn reachable_without_ignores(query: &SearchBuilder, path: &Path, depth: usize) -> bool {
     let check = path.to_owned();
     let mut builder = walker(query);
     builder
         .standard_filters(false)
         .max_depth(Some(depth))
         .filter_entry(move |entry| check.starts_with(entry.path()));
-    for entry in builder.build() {
-        if entry?.path() == path {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    // Skip errors: the first walk reports those on visible entries, and the rest
+    // belong to unrelated hidden or ignored ones, such as broken symlinks.
+    builder.build().flatten().any(|entry| entry.path() == path)
 }
