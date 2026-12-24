@@ -39,6 +39,7 @@ for entry in routes.walk()? {
 |---|---|
 | A filename from a user, including punctuation | `.name_contains("report[1]")` |
 | A full name or a stem with explicit extensions | `.name_exact("Cargo.toml")` or `.name_exact("route").extensions(["ts"])` |
+| A multi-part ending | `.extensions(["tar.gz", "d.ts"])` |
 | A filename regex | `.name_regex(r"^report-[0-9]+\.csv$")` |
 | A pattern relative to each root | `.glob("src/**/*.rs").exclude_glob("**/generated/**")` |
 | Recent files under a size cap | `.modified_within(Duration::from_secs(3600)).max_file_size(1_048_576_u64)` |

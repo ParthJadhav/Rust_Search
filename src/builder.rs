@@ -168,6 +168,8 @@ impl SearchBuilder {
     }
 
     /// Match a literal filename. With an extension filter, match the stem instead.
+    /// The stem excludes the whole matched extension: `types` for `types.d.ts`
+    /// with [`Self::extensions`] set to `["d.ts"]`.
     pub fn name_exact(mut self, text: impl Into<String>) -> Self {
         self.name = Some(Name::Literal(text.into()));
         self.strict = true;
@@ -204,7 +206,8 @@ impl SearchBuilder {
     }
 
     /// Replace the extension filter with literal final suffixes. Leading dots
-    /// are optional. An empty list removes the filter.
+    /// are optional. A value containing another dot, such as `tar.gz`, matches
+    /// the end of the filename. An empty list removes the filter.
     pub fn extensions(mut self, extensions: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.legacy_ext = None;
         self.extensions = extensions
