@@ -1,5 +1,9 @@
 # Release notes
 
+## Unreleased
+
+- With no explicit entry type, size and date filters no longer stop `SearchBuilder::build()` from searching child directories. They check results only, at every depth, so large files in subdirectories and files edited in place inside older directories are now found. Directories are still returned only when they pass every filter. Custom predicates still prune the directories they reject. **Existing callers that combine an untyped `build()` with size or date filters get more results and visit more directories.** To keep a search shallow, set `depth`. To skip specific directories, use `exclude_dirs`, `exclude_glob` or a custom predicate.
+
 ## 2.2.1
 
 - Restored the 2.1 `similarity_sort(&mut Vec<String>, &str)` signature. This lets Rust infer the type of a preceding `.collect()`. If you used the generic 2.2.0 function with a slice or array, call `similarity_sort_slice` instead. For a vector, remove any explicit type argument on the function.

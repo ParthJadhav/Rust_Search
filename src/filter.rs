@@ -57,7 +57,7 @@ fn timestamp(
     })
 }
 
-pub fn is_recent(
+fn is_recent(
     entry: &DirEntry,
     metadata: &Metadata,
     age: Duration,
@@ -69,10 +69,12 @@ pub fn is_recent(
 }
 
 // Metadata is fetched at most once, and only after cheap name/type checks.
+// Set `skip_custom` when pruning already ran the custom predicates on this entry.
 pub fn matches_all(
     entry: &DirEntry,
     query: &SearchBuilder,
     now: SystemTime,
+    skip_custom: bool,
 ) -> Result<bool, crate::SearchError> {
     let filters = &query.filters;
     let size = query
@@ -94,7 +96,7 @@ pub fn matches_all(
     }
     for filter in filters {
         let keep = match (filter, metadata.as_ref()) {
-            (FilterType::Custom(f), _) => f.apply(entry)?,
+            (FilterType::Custom(f), _) => skip_custom || f.apply(entry)?,
             (FilterType::Created(order, t), Some(m)) => {
                 timestamp(entry, m.created())?.cmp(t) == *order
             }

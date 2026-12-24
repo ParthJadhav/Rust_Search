@@ -1,10 +1,12 @@
-use rust_search::{similarity_sort, Explanation, Search, SearchBuilder, SearchError};
+use rust_search::{
+    similarity_sort, Explanation, FileSize, FilterExt, Search, SearchBuilder, SearchError,
+};
 use std::{
     fs,
     path::Path,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, Mutex,
     },
     time::Duration,
 };
@@ -465,6 +467,92 @@ fn legacy_directory_deny_rules_still_protect_descendants() {
                 .unwrap(),
             [d.path().join("src/main.rs")]
         );
+    }
+}
+
+#[test]
+fn size_filters_search_small_directories_in_untyped_builds() {
+    let d = tree(&["small.txt", "a/small.txt", "a/b/large.bin"]);
+    let large = d.path().join("a/b/large.bin");
+    fs::write(&large, vec![0; 1_048_577]).unwrap();
+    for threads in [1, 2] {
+        // Directories are searched, but still have to pass the filter themselves.
+        let paths = SearchBuilder::default()
+            .location(d.path())
+            .file_size_greater(FileSize::Megabyte(1.0))
+            .threads(threads)
+            .build()
+            .map(std::path::PathBuf::from)
+            .collect::<Vec<_>>();
+        assert_eq!(paths, std::slice::from_ref(&large));
+    }
+}
+
+#[test]
+fn custom_denials_prune_on_either_side_of_a_size_filter() {
+    let d = tree(&["src/nested/large.bin", "denied/nested/large.bin"]);
+    let large = d.path().join("src/nested/large.bin");
+    for path in [&large, &d.path().join("denied/nested/large.bin")] {
+        fs::write(path, vec![0; 1_048_577]).unwrap();
+    }
+    for threads in [1, 2] {
+        for custom_first in [true, false] {
+            let seen = Arc::new(Mutex::new(vec![]));
+            let log = seen.clone();
+            let deny = move |q: SearchBuilder| {
+                q.custom_filter(move |entry| {
+                    log.lock().unwrap().push(entry.path().to_owned());
+                    entry.file_name() != "denied"
+                })
+            };
+            let size = |q: SearchBuilder| q.file_size_greater(FileSize::Megabyte(1.0));
+            let q = SearchBuilder::default().location(d.path()).threads(threads);
+            let q = if custom_first {
+                size(deny(q))
+            } else {
+                deny(size(q))
+            };
+            let paths = q.build().map(std::path::PathBuf::from).collect::<Vec<_>>();
+            assert_eq!(paths, std::slice::from_ref(&large));
+
+            // The predicate runs once per entry and never below a denied directory.
+            let mut seen = seen.lock().unwrap().clone();
+            seen.sort_unstable();
+            let mut expected = ["denied", "src", "src/nested", "src/nested/large.bin"]
+                .map(|name| d.path().join(name))
+                .to_vec();
+            if custom_first {
+                expected.insert(0, d.path().to_owned());
+            }
+            assert_eq!(seen, expected);
+        }
+    }
+}
+
+// Opening a directory to backdate it only works on Unix.
+#[cfg(unix)]
+#[test]
+fn modified_after_searches_old_directories_in_untyped_builds() {
+    let d = tree(&["old/nested/fresh.txt"]);
+    let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+    let old = d.path().join("old");
+    for dir in [&old, &old.join("nested")] {
+        fs::File::open(dir)
+            .unwrap()
+            .set_modified(hour_ago - Duration::from_secs(86_400))
+            .unwrap();
+    }
+    for threads in [1, 2] {
+        let q = SearchBuilder::default()
+            .location(d.path())
+            .modified_after(hour_ago)
+            .threads(threads);
+        // A custom predicate turns pruning on. It must not let old directories through.
+        for q in [q.clone(), q.custom_filter(|_| true)] {
+            let mut paths = q.build().map(std::path::PathBuf::from).collect::<Vec<_>>();
+            paths.sort_unstable();
+            assert_eq!(paths, [d.path().to_owned(), old.join("nested/fresh.txt")]);
+        }
     }
 }
 
