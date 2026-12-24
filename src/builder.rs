@@ -182,8 +182,8 @@ impl SearchBuilder {
     }
 
     /// Legacy extension expression. Supports `(js|ts)`, dotted lists like
-    /// `.lnk|.exe`, and `*` (any extension or none). Use [`Self::extensions`]
-    /// for literal values.
+    /// `.lnk|.exe`, and `*` or `.*` (any extension or none). Use
+    /// [`Self::extensions`] for literal values.
     pub fn ext(mut self, ext: impl Into<String>) -> Self {
         self.extensions.clear();
         let ext = ext.into();
@@ -195,7 +195,7 @@ impl SearchBuilder {
                 && s.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-')))
             });
         self.legacy_ext = match ext.as_str() {
-            "*" => None,
+            "*" | ".*" => None,
             _ if dotted_list => Some(ext[1..].replace("|.", "|")),
             _ => Some(strip_dot(ext)),
         };
