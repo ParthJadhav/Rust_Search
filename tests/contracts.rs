@@ -405,7 +405,12 @@ fn legacy_signature_and_pattern_operators() {
     let q = Search::in_dir(dir.path());
     assert_eq!(paths(&q.clone().ext("?"), dir.path()), Vec::<String>::new());
     assert!(paths(&q.clone().extensions(["*"]), dir.path()).is_empty());
-    assert_eq!(paths(&q.ext("*"), dir.path()).len(), 4);
+    assert!(paths(&q.clone().extensions([".*"]), dir.path()).is_empty());
+    assert_eq!(paths(&q.clone().ext("*"), dir.path()).len(), 4);
+    assert_eq!(
+        paths(&q.ext(".*"), dir.path()),
+        ["README", "a.rs", "a.x", "b.y"]
+    );
 }
 
 #[test]
