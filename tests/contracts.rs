@@ -868,3 +868,55 @@ fn symlinked_directory_roots_are_omitted_from_explicit_searches() {
             .contains(&root));
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn filters_check_the_target_of_a_linked_file_root() {
+    use std::time::SystemTime;
+    let d = tempdir().unwrap();
+    let (target, link) = (d.path().join("real.txt"), d.path().join("link.txt"));
+    fs::write(&target, vec![0; 8 * 1024]).unwrap();
+    let hour = Duration::from_secs(3600);
+    let hour_ago = SystemTime::now() - hour;
+    fs::File::options()
+        .write(true)
+        .open(&target)
+        .unwrap()
+        .set_modified(hour_ago - Duration::from_secs(86_400))
+        .unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let kb = FileSize::Kilobyte;
+
+    for threads in [1, 2] {
+        let q = Search::in_dir(&link).threads(threads);
+        let mut found = vec![
+            ("no filter", q.clone()),
+            ("max_file_size", q.clone().max_file_size(kb(8.0))),
+            ("larger", q.clone().file_size_greater(kb(4.0))),
+            ("equal", q.clone().file_size_equal(kb(8.0))),
+            ("modified_before", q.clone().modified_before(hour_ago)),
+        ];
+        // Some filesystems do not record creation times.
+        if let Ok(created) = fs::metadata(&target).unwrap().created() {
+            found.push(("created_at", q.clone().created_at(created)));
+        }
+        for (name, q) in found {
+            assert_eq!(
+                q.sorted_paths().unwrap(),
+                std::slice::from_ref(&link),
+                "{name} with {threads} threads"
+            );
+        }
+        for (name, q) in [
+            ("max_file_size", q.clone().max_file_size(kb(4.0))),
+            ("smaller", q.clone().file_size_smaller(kb(4.0))),
+            ("modified_within", q.clone().modified_within(hour)),
+            ("modified_after", q.clone().modified_after(hour_ago)),
+        ] {
+            assert!(
+                q.sorted_paths().unwrap().is_empty(),
+                "{name} with {threads} threads"
+            );
+        }
+    }
+}

@@ -2,7 +2,7 @@ use super::SearchBuilder;
 use ignore::DirEntry;
 use std::{
     cmp::Ordering,
-    fs::Metadata,
+    fs::{self, Metadata},
     panic::AssertUnwindSafe,
     sync::Arc,
     time::{Duration, SystemTime},
@@ -68,6 +68,19 @@ fn is_recent(
         .map_or(false, |elapsed| elapsed <= age))
 }
 
+// The parallel walker gives a root that links to a file its target's type, but
+// `DirEntry::metadata` still describes the link on Unix. Read the target, as the
+// serial walker does. `path_is_symlink` is false for this entry.
+fn metadata(entry: &DirEntry) -> Result<Metadata, crate::SearchError> {
+    if entry.depth() == 0 && entry.file_type().map_or(false, |t| t.is_file()) {
+        return fs::metadata(entry.path()).map_err(|source| crate::SearchError::Metadata {
+            path: entry.path().to_owned(),
+            source,
+        });
+    }
+    Ok(entry.metadata()?)
+}
+
 // Metadata is fetched at most once, and only after cheap name/type checks.
 // Set `skip_custom` when pruning already ran the custom predicates on this entry.
 pub fn matches_all(
@@ -83,7 +96,7 @@ pub fn matches_all(
     let needs_meta = size.is_some()
         || query.recent.is_some()
         || filters.iter().any(|f| !matches!(f, FilterType::Custom(_)));
-    let metadata = needs_meta.then(|| entry.metadata()).transpose()?;
+    let metadata = needs_meta.then(|| metadata(entry)).transpose()?;
     if let Some(m) = &metadata {
         if size.map_or(false, |n| m.len() > n) {
             return Ok(false);
