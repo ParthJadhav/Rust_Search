@@ -31,6 +31,20 @@ impl CancellationToken {
     }
 }
 
+/// Tells one walk's workers to stop. Internal shutdown sets only `shutdown`, so
+/// the caller's token reports nothing but requested cancellation.
+#[derive(Clone)]
+struct Stop {
+    caller: CancellationToken,
+    shutdown: CancellationToken,
+}
+
+impl Stop {
+    fn requested(&self) -> bool {
+        self.shutdown.is_cancelled() || self.caller.is_cancelled()
+    }
+}
+
 /// 2.x convenience iterator over lossy display strings. See [`SearchBuilder::walk`].
 pub struct Search(pub(crate) SearchPaths);
 impl Search {
@@ -155,14 +169,14 @@ impl Serial {
 fn parallel(
     walker: WalkBuilder,
     matcher: Matcher,
-    stop: CancellationToken,
+    stop: Stop,
 ) -> Result<Receiver<Item>, SearchError> {
     let (tx, rx) = flume::bounded(QUEUE);
     std::thread::Builder::new()
         .name("rust-search".into())
         .spawn(move || {
             let send = |mut item: Item| loop {
-                if stop.is_cancelled() {
+                if stop.requested() {
                     return WalkState::Quit;
                 }
                 match tx.try_send(item) {
@@ -180,7 +194,7 @@ fn parallel(
                 walker.build_parallel().run(|| {
                     Box::new(|result| {
                         // Check before matching, including on walks with zero hits.
-                        if stop.is_cancelled() {
+                        if stop.requested() {
                             return WalkState::Quit;
                         }
                         let entry = match result {
@@ -217,7 +231,7 @@ enum Source {
 /// [`Self::cancellation_token`] to signal a running search from another thread.
 pub struct Walk {
     source: Option<Source>,
-    stop: CancellationToken,
+    stop: Stop,
     seen: Option<HashSet<PathBuf>>,
     remaining: Option<usize>,
 }
@@ -235,11 +249,15 @@ impl Walk {
         q: &SearchBuilder,
         threads: usize,
         legacy: bool,
-        stop: CancellationToken,
+        caller: CancellationToken,
     ) -> Result<Self, SearchError> {
-        if stop.is_cancelled() {
+        if caller.is_cancelled() {
             return Err(SearchError::Cancelled);
         }
+        let stop = Stop {
+            caller,
+            shutdown: CancellationToken::default(),
+        };
         if q.depth.map_or(false, |depth| depth < q.min_depth) {
             return Err(SearchError::InvalidOptions("min_depth exceeds depth"));
         }
@@ -277,10 +295,10 @@ impl Walk {
             let mut builder = walker(q);
             if prune.is_some() || !q.excludes.is_empty() || !q.excluded_dirs.is_empty() {
                 let exclusions = Arc::clone(&matcher.exclusions);
-                let cancel = stop.clone();
+                let stop = stop.clone();
                 let now = matcher.now;
                 builder.filter_entry(move |entry| {
-                    if cancel.is_cancelled() {
+                    if stop.requested() {
                         return false;
                     }
                     // Only prune child directories. Matcher handles file globs.
@@ -315,14 +333,15 @@ impl Walk {
     }
 
     /// Get a handle to interrupt this walk. Explicit cancellation yields one
-    /// [`SearchError::Cancelled`] before the iterator ends.
+    /// [`SearchError::Cancelled`] before the iterator ends. Reaching a limit,
+    /// a failed search or dropping the walk does not set the token.
     pub fn cancellation_token(&self) -> CancellationToken {
-        self.stop.clone()
+        self.stop.caller.clone()
     }
 
     fn finish(&mut self) {
         if matches!(self.source, Some(Source::Parallel(_))) {
-            self.stop.cancel();
+            self.stop.shutdown.cancel();
         }
         self.source = None;
     }
@@ -337,11 +356,11 @@ impl Iterator for Walk {
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             let source = self.source.as_mut()?;
-            let item = if self.stop.is_cancelled() {
+            let item = if self.stop.caller.is_cancelled() {
                 None
             } else {
                 match source {
-                    Source::Serial(w) => w.read(&self.stop),
+                    Source::Serial(w) => w.read(&self.stop.caller),
                     Source::Parallel(rx) => match rx.try_recv().or_else(|_| rx.recv_timeout(CHECK))
                     {
                         Ok(value) => Some(value),
@@ -350,7 +369,7 @@ impl Iterator for Walk {
                     },
                 }
             };
-            if self.stop.is_cancelled() {
+            if self.stop.caller.is_cancelled() {
                 self.source = None;
                 return Some(Err(SearchError::Cancelled));
             }

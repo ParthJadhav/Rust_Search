@@ -367,6 +367,57 @@ fn lazy_limit_and_error_accounting() {
 }
 
 #[test]
+fn internal_shutdown_does_not_signal_cancellation() {
+    let d = tree(&["one", "two", "three"]);
+    for threads in [1, 4] {
+        let q = Search::in_dir(d.path()).threads(threads);
+        let mut walk = q.clone().limit(1).walk().unwrap();
+        let token = walk.cancellation_token();
+        assert!(walk.next().unwrap().is_ok());
+        assert!(!token.is_cancelled(), "limit with {threads} threads");
+        assert!(walk.next().is_none());
+        assert!(!token.is_cancelled());
+        drop(walk);
+        assert!(!token.is_cancelled());
+
+        let walk = q.clone().walk().unwrap();
+        let token = walk.cancellation_token();
+        drop(walk);
+        assert!(!token.is_cancelled(), "early drop with {threads} threads");
+
+        let mut walk = q
+            .custom_filter(|_| panic!("intentional test panic"))
+            .walk()
+            .unwrap();
+        let token = walk.cancellation_token();
+        assert!(matches!(
+            walk.next(),
+            Some(Err(SearchError::FilterPanicked))
+        ));
+        assert!(!token.is_cancelled(), "panic with {threads} threads");
+    }
+}
+
+#[cfg(feature = "fuzzy")]
+#[test]
+fn failed_parallel_snapshot_does_not_cancel_the_callers_token() {
+    let d = tree(&["one", "two"]);
+    let token = rust_search::CancellationToken::default();
+    let result = Search::in_dir(d.path().join("missing"))
+        .threads(4)
+        .snapshot_cancellable(&token);
+    assert!(!matches!(result, Ok(_) | Err(SearchError::Cancelled)));
+    assert!(!token.is_cancelled());
+
+    let snapshot = Search::in_dir(d.path())
+        .threads(4)
+        .snapshot_cancellable(&token)
+        .unwrap();
+    assert_eq!(snapshot.len(), 2);
+    assert!(!token.is_cancelled());
+}
+
+#[test]
 fn dropping_parallel_no_match_stops_visits() {
     let d = tempdir().unwrap();
     for i in 0..1000 {
