@@ -5,7 +5,7 @@ use nucleo_matcher::{
 };
 use std::{
     cmp::Reverse,
-    collections::BinaryHeap,
+    collections::{BinaryHeap, HashMap},
     path::{Component, Path, PathBuf},
 };
 
@@ -23,20 +23,73 @@ fn absolute(path: &Path) -> Result<PathBuf, SearchError> {
     })
 }
 
+struct Roots<'a> {
+    ordered: &'a [(&'a Path, PathBuf)],
+    by_path: HashMap<&'a Path, usize>,
+    depths: Vec<bool>,
+}
+
+impl<'a> Roots<'a> {
+    fn new(ordered: &'a [(&'a Path, PathBuf)]) -> Self {
+        // Small searches need no index allocation.
+        let mut by_path = HashMap::new();
+        let mut depths = Vec::new();
+        if ordered.len() >= 16 {
+            by_path.reserve(ordered.len());
+            for (i, (_, prefix)) in ordered.iter().enumerate() {
+                by_path.entry(prefix.as_path()).or_insert(i);
+                let depth = prefix.components().count();
+                if depth >= depths.len() {
+                    depths.resize(depth + 1, false);
+                }
+                depths[depth] = true;
+            }
+        }
+        Self {
+            ordered,
+            by_path,
+            depths,
+        }
+    }
+
+    fn containing<'p>(&self, key: &'p Path) -> Option<(&'a Path, &'p Path)> {
+        if self.by_path.is_empty() {
+            return self.ordered.iter().find_map(|(root, prefix)| {
+                let suffix = key.strip_prefix(prefix).ok()?;
+                (!suffix.components().any(|part| part == Component::ParentDir))
+                    .then_some((*root, suffix))
+            });
+        }
+
+        // Only hash ancestors at configured depths, even for very deep files.
+        // The earliest configured root wins, not necessarily the nearest one.
+        let mut parts = key.components();
+        let mut best = self.ordered.len();
+        for depth in (0..=parts.clone().count()).rev() {
+            if self.depths.get(depth) == Some(&true) {
+                if let Some(&i) = self.by_path.get(parts.as_path()) {
+                    best = best.min(i);
+                }
+            }
+            // A root may end in .., but the suffix must never cross it.
+            if parts.next_back() == Some(Component::ParentDir) {
+                break;
+            }
+        }
+        let (root, prefix) = self.ordered.get(best)?;
+        Some((*root, key.strip_prefix(prefix).ok()?))
+    }
+}
+
 impl Candidate {
-    fn new(mut path: PathBuf, roots: &[(&Path, PathBuf)]) -> Result<Self, SearchError> {
+    fn new(mut path: PathBuf, roots: &Roots<'_>) -> Result<Self, SearchError> {
         // For a single root, entries already have the configured spelling.
-        let normalized = (roots.len() > 1).then(|| absolute(&path)).transpose()?;
+        let normalized = (roots.ordered.len() > 1)
+            .then(|| absolute(&path))
+            .transpose()?;
         let key = normalized.as_deref().unwrap_or(&path);
         let mut text = None;
-        for (root, prefix) in roots {
-            let Ok(suffix) = key.strip_prefix(prefix) else {
-                continue;
-            };
-            // `/a/../b` starts with `/a` lexically but is not inside it.
-            if suffix.components().any(|part| part == Component::ParentDir) {
-                continue;
-            }
+        if let Some((root, suffix)) = roots.containing(key) {
             if suffix.as_os_str().is_empty() {
                 // Explicit file root, possibly also found under a parent.
                 path = root.to_path_buf();
@@ -46,7 +99,6 @@ impl Candidate {
                     path = root.join(suffix);
                 }
             }
-            break;
         }
         let text = text.unwrap_or_else(|| {
             path.file_name()
@@ -103,6 +155,7 @@ impl SearchBuilder {
                 Ok((root.as_path(), normalized))
             })
             .collect::<Result<Vec<_>, SearchError>>()?;
+        let roots = Roots::new(&roots);
         let mut rows = walk
             .map(|entry| Candidate::new(entry?.into_path(), &roots))
             .collect::<Result<Vec<_>, _>>()?;
@@ -266,5 +319,51 @@ impl<'a> Session<'a> {
             .into_iter()
             .map(|key| rows[key.4].path.as_path())
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indexed_roots_match_ordered_scan() {
+        let mut paths = [
+            "project/./src",
+            "project/src",
+            "project",
+            "project/src/lib.rs",
+            "project/src/..",
+            "project/src/../tests",
+        ];
+        for _ in 0..paths.len() {
+            let mut roots: Vec<_> = paths
+                .iter()
+                .map(|path| (Path::new(path), PathBuf::from(path)))
+                .collect();
+            roots.resize(32, (Path::new("other"), PathBuf::from("other")));
+            let scan = Roots::new(&roots[..paths.len()]);
+            let index = Roots::new(&roots);
+            assert!(!index.by_path.is_empty());
+            for path in [
+                "project/src/lib.rs",
+                "project/src/./nested/mod.rs",
+                "project/src/../tests/case.rs",
+                "project/src/../file.rs",
+                "project/../unrelated.rs",
+                "project-copy/src/lib.rs",
+            ] {
+                // Path equality alone would miss changes to the spelling.
+                let spelling = |(root, suffix): (&Path, &Path)| {
+                    (root.as_os_str().to_owned(), suffix.as_os_str().to_owned())
+                };
+                assert_eq!(
+                    index.containing(Path::new(path)).map(spelling),
+                    scan.containing(Path::new(path)).map(spelling),
+                    "{paths:?} with {path}"
+                );
+            }
+            paths.rotate_left(1);
+        }
     }
 }
