@@ -9,7 +9,7 @@ use std::{
     collections::HashSet,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
     time::Duration,
@@ -170,6 +170,7 @@ fn parallel(
     walker: WalkBuilder,
     matcher: Matcher,
     stop: Stop,
+    root_count: Option<usize>,
 ) -> Result<Receiver<Item>, SearchError> {
     let (tx, rx) = flume::bounded(QUEUE);
     std::thread::Builder::new()
@@ -190,6 +191,11 @@ fn parallel(
                     Err(SendTimeoutError::Timeout(value)) => item = value,
                 }
             };
+            // Count only completed, regular file roots. A directory, a missing
+            // root or a special file keeps the count above zero, so mixed walks
+            // always finish normally. Use the walker's type to avoid a second
+            // metadata lookup (and a race if the root changes).
+            let remaining = root_count.map(AtomicUsize::new);
             let run = || {
                 walker.build_parallel().run(|| {
                     Box::new(|result| {
@@ -206,11 +212,23 @@ fn parallel(
                                 return WalkState::Quit;
                             }
                         }
-                        match matcher.matches(&entry) {
+                        let file_root = entry.depth() == 0
+                            && entry.file_type().map_or(false, |kind| kind.is_file());
+                        let state = match matcher.matches(&entry) {
                             Ok(true) => send(Ok(entry)),
                             Ok(false) => WalkState::Continue,
                             Err(error) => send(Err(error)),
+                        };
+                        // Signal idle workers only after the last callback and
+                        // send. The channel, not this counter, carries results.
+                        if file_root
+                            && remaining
+                                .as_ref()
+                                .map_or(false, |left| left.fetch_sub(1, Ordering::Relaxed) == 1)
+                        {
+                            return WalkState::Quit;
                         }
+                        state
                     })
                 });
             };
@@ -321,7 +339,13 @@ impl Walk {
                 })))
             } else {
                 builder.threads(threads);
-                Some(Source::Parallel(parallel(builder, matcher, stop.clone())?))
+                let root_count = q.threads.is_none().then_some(1 + q.extra.len());
+                Some(Source::Parallel(parallel(
+                    builder,
+                    matcher,
+                    stop.clone(),
+                    root_count,
+                )?))
             }
         };
         Ok(Self {
