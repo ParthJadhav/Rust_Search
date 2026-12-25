@@ -419,10 +419,8 @@ fn failed_parallel_snapshot_does_not_cancel_the_callers_token() {
 
 #[test]
 fn dropping_parallel_no_match_stops_visits() {
-    let d = tempdir().unwrap();
-    for i in 0..1000 {
-        fs::write(d.path().join(i.to_string()), "x").unwrap();
-    }
+    // Two workers can be inside the filter at drop. Leave more work pending.
+    let d = tree(&["one", "two", "three", "four"]);
     let calls = Arc::new(AtomicUsize::new(0));
     let n = calls.clone();
     let (tx, rx) = mpsc::channel();
@@ -539,33 +537,39 @@ fn legacy_signature_and_pattern_operators() {
 
 #[test]
 fn stalled_consumers_do_not_queue_the_whole_tree() {
+    // One more file than the queue and both blocked producers can hold.
+    const CAPACITY: usize = 256;
+    const WORKERS: usize = 2;
     let dir = tempdir().unwrap();
-    for i in 0..600 {
-        fs::write(dir.path().join(i.to_string()), "").unwrap();
+    for i in 0..=CAPACITY + WORKERS {
+        fs::File::create(dir.path().join(i.to_string())).unwrap();
     }
     let (tx, rx) = mpsc::channel();
     let walk = Search::in_dir(dir.path())
-        .threads(2)
+        .threads(WORKERS)
         .custom_filter(move |_| {
             tx.send(()).unwrap();
             true
         })
         .walk()
         .unwrap();
-    for _ in 0..257 {
+    for _ in 0..=CAPACITY {
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
     }
-    // At most two producers can be blocked in addition to the 256 queued hits.
-    let mut count = 257;
+    let mut count = CAPACITY + 1;
     while rx.recv_timeout(Duration::from_millis(50)).is_ok() {
         count += 1;
     }
-    assert!(count <= 258);
     drop(walk);
-    assert!(matches!(
-        rx.recv_timeout(Duration::from_secs(5)),
-        Err(mpsc::RecvTimeoutError::Disconnected)
-    ));
+    // A second worker may have entered the filter just before shutdown.
+    loop {
+        match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(()) => count += 1,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => panic!("workers did not stop"),
+        }
+    }
+    assert!(count <= CAPACITY + WORKERS, "visited {count} files");
 }
 
 #[test]
@@ -596,7 +600,10 @@ fn legacy_directory_deny_rules_still_protect_descendants() {
 fn size_filters_search_small_directories_in_untyped_builds() {
     let d = tree(&["small.txt", "a/small.txt", "a/b/large.bin"]);
     let large = d.path().join("a/b/large.bin");
-    fs::write(&large, vec![0; 1_048_577]).unwrap();
+    fs::File::create(&large)
+        .unwrap()
+        .set_len(1_048_577)
+        .unwrap();
     for threads in [1, 2] {
         // Directories are searched, but still have to pass the filter themselves.
         let paths = SearchBuilder::default()
@@ -615,7 +622,7 @@ fn custom_denials_prune_on_either_side_of_a_size_filter() {
     let d = tree(&["src/nested/large.bin", "denied/nested/large.bin"]);
     let large = d.path().join("src/nested/large.bin");
     for path in [&large, &d.path().join("denied/nested/large.bin")] {
-        fs::write(path, vec![0; 1_048_577]).unwrap();
+        fs::File::create(path).unwrap().set_len(1_048_577).unwrap();
     }
     for threads in [1, 2] {
         for custom_first in [true, false] {

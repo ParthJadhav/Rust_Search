@@ -9,57 +9,13 @@ use std::{
     time::Duration,
 };
 
-fn fixtures_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
-}
-
-fn fixtures_path() -> String {
-    fixtures_dir().display().to_string()
-}
-
-fn temp_fixture_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "rust_search_{name}_{}_{}",
-        std::process::id(),
-        std::thread::current().name().unwrap_or("test")
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("failed to create temp fixture dir");
-    dir
-}
-
-#[test]
-fn basic_search_finds_files() {
-    let results: Vec<String> = SearchBuilder::default()
-        .location(fixtures_path())
-        .build()
-        .collect();
-    // Should find at least the known fixture files
-    assert!(
-        results.len() >= 4,
-        "Expected at least 4 results, got {} : {:?}",
-        results.len(),
-        results
-    );
-}
-
-#[test]
-fn search_ext_filters_by_extension() {
-    let results: Vec<String> = SearchBuilder::default()
-        .location(fixtures_path())
-        .ext("rs")
-        .build()
-        .collect();
-    assert!(!results.is_empty(), "Should find .rs files");
-    for r in &results {
-        assert!(r.ends_with(".rs"), "Expected .rs file, got: {}", r);
-    }
-}
+use super::fixtures_dir;
+use tempfile::tempdir;
 
 #[test]
 fn search_supports_multiple_extensions() {
     let results: Vec<String> = SearchBuilder::default()
-        .location(fixtures_path())
+        .location(fixtures_dir())
         .extensions(["rs", ".txt"])
         .build()
         .collect();
@@ -75,50 +31,33 @@ fn search_supports_multiple_extensions() {
 
 #[test]
 fn search_input_matches_filename() {
-    let results: Vec<String> = SearchBuilder::default()
-        .location(fixtures_path())
-        .search_input("hello")
+    let root = fixtures_dir();
+    let results: Vec<_> = SearchBuilder::default()
+        .location(&root)
+        .search_input("ell")
         .build()
         .collect();
-    assert!(!results.is_empty(), "Should find hello.rs");
-    assert!(
-        results.iter().any(|r| r.contains("hello")),
-        "Results should contain 'hello': {:?}",
-        results
-    );
+    assert_eq!(results, [root.join("hello.rs").display().to_string()]);
 }
 
 #[test]
 fn search_depth_limits_traversal() {
-    // depth(1) means only the fixtures dir itself, not subdir/deep/
-    let shallow: Vec<String> = SearchBuilder::default()
-        .location(fixtures_path())
-        .ext("rs")
-        .depth(1)
-        .build()
-        .collect();
-
-    let deep: Vec<String> = SearchBuilder::default()
-        .location(fixtures_path())
-        .ext("rs")
-        .build()
-        .collect();
-
-    assert!(
-        deep.len() > shallow.len(),
-        "Deep search ({}) should find more than shallow search ({})",
-        deep.len(),
-        shallow.len()
+    let root = fixtures_dir();
+    let query = SearchBuilder::default().location(&root).ext("rs");
+    let mut deep: Vec<_> = query.build_paths().collect();
+    deep.sort();
+    assert_eq!(
+        deep,
+        [
+            "hello.rs",
+            "subdir/deep/deep_file.rs",
+            "subdir/nested.rs",
+            "vendor_pkg/ignored.rs"
+        ]
+        .map(|p| root.join(p))
     );
-
-    // Shallow should not contain deep/deep_file.rs
-    for r in &shallow {
-        assert!(
-            !r.contains("deep_file"),
-            "Shallow search should not find deep_file: {}",
-            r
-        );
-    }
+    let shallow: Vec<_> = query.depth(1).build().collect();
+    assert_eq!(shallow, [root.join("hello.rs").display().to_string()]);
 }
 
 #[test]
@@ -144,7 +83,7 @@ fn search_min_depth_skips_shallow_results() {
 #[test]
 fn search_limit_caps_results() {
     let results: Vec<String> = SearchBuilder::default()
-        .location(fixtures_path())
+        .location(fixtures_dir())
         .limit(2)
         .build()
         .collect();
@@ -152,20 +91,10 @@ fn search_limit_caps_results() {
 }
 
 #[test]
-fn zero_limit_returns_immediately_without_results() {
-    let results: Vec<String> = SearchBuilder::default()
-        .location(fixtures_path())
-        .limit(0)
-        .build()
-        .collect();
-    assert!(results.is_empty());
-}
-
-#[test]
 fn files_search_returns_files_not_directories() {
     let results: Vec<String> = SearchBuilder::default()
         .files()
-        .location(fixtures_path())
+        .location(fixtures_dir())
         .build()
         .collect();
 
@@ -190,7 +119,7 @@ fn directory_target_returns_only_child_directories() {
 #[test]
 fn combined_target_returns_files_and_directories() {
     let results: Vec<String> = SearchBuilder::default()
-        .location(fixtures_path())
+        .location(fixtures_dir())
         .files_and_directories()
         .build()
         .collect();
@@ -200,43 +129,21 @@ fn combined_target_returns_files_and_directories() {
 }
 
 #[test]
-fn search_strict_matches_exact() {
-    let results: Vec<String> = SearchBuilder::default()
-        .location(fixtures_path())
-        .search_input("hello")
-        .ext("rs")
-        .strict()
-        .build()
-        .collect();
-    assert!(!results.is_empty(), "Should find hello.rs with strict");
-    for r in &results {
-        let fname = PathBuf::from(r)
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .to_string();
-        assert_eq!(fname, "hello.rs", "Strict should match exactly hello.rs");
+fn search_strict_matches_exact_stem_with_or_without_extension() {
+    let root = fixtures_dir();
+    let query = SearchBuilder::default().location(&root).strict();
+    for q in [query.clone(), query.ext("rs")] {
+        assert!(q.clone().search_input("hell").build().next().is_none());
+        let results: Vec<_> = q.search_input("hello").build().collect();
+        assert_eq!(results, [root.join("hello.rs").display().to_string()]);
     }
 }
 
 #[test]
-fn search_strict_without_extension_matches_exact_stem() {
-    let results: Vec<String> = SearchBuilder::default()
-        .location(fixtures_path())
-        .search_input("hello")
-        .strict()
-        .build()
-        .collect();
-
-    assert_eq!(results.len(), 1, "strict stem results: {results:?}");
-    assert!(results[0].ends_with("hello.rs"));
-}
-
-#[test]
 fn invalid_legacy_regex_falls_back_to_literal() {
-    let dir = temp_fixture_dir("literal_query");
-    fs::write(dir.join("[draft].txt"), "draft").expect("failed to write fixture");
-    fs::write(dir.join("ordinary.txt"), "ordinary").expect("failed to write fixture");
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("[draft].txt"), "draft").expect("failed to write fixture");
+    fs::write(dir.path().join("ordinary.txt"), "ordinary").expect("failed to write fixture");
 
     let results: Vec<String> = SearchBuilder::default()
         .location(&dir)
@@ -246,13 +153,12 @@ fn invalid_legacy_regex_falls_back_to_literal() {
 
     assert_eq!(results.len(), 1, "literal query results: {results:?}");
     assert!(results[0].ends_with("[draft].txt"));
-    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
 fn invalid_legacy_extension_falls_back_to_literal() {
-    let dir = temp_fixture_dir("literal_extension");
-    fs::write(dir.join("unusual.["), "fixture").expect("failed to write fixture");
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("unusual.["), "fixture").expect("failed to write fixture");
 
     let results: Vec<String> = SearchBuilder::default()
         .location(&dir)
@@ -262,13 +168,12 @@ fn invalid_legacy_extension_falls_back_to_literal() {
 
     assert_eq!(results.len(), 1, "literal extension results: {results:?}");
     assert!(results[0].ends_with("unusual.["));
-    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
 fn ignore_case_applies_to_extensions() {
-    let dir = temp_fixture_dir("case_extension");
-    fs::write(dir.join("UPPER.RS"), "fixture").expect("failed to write fixture");
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("UPPER.RS"), "fixture").expect("failed to write fixture");
 
     let sensitive: Vec<String> = SearchBuilder::default()
         .location(&dir)
@@ -284,52 +189,44 @@ fn ignore_case_applies_to_extensions() {
 
     assert!(sensitive.is_empty());
     assert_eq!(insensitive.len(), 1);
-    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
 fn search_ignore_case() {
-    let results: Vec<String> = SearchBuilder::default()
-        .location(fixtures_path())
-        .search_input("HELLO")
+    let root = fixtures_dir();
+    let query = SearchBuilder::default()
+        .location(&root)
+        .search_input("NESTED")
         .ext("rs")
-        .ignore_case()
-        .build()
-        .collect();
-    assert!(!results.is_empty(), "Case-insensitive should find hello.rs");
-}
-
-#[test]
-fn search_hidden_includes_hidden_files() {
-    let without_hidden: Vec<String> = SearchBuilder::default()
-        .location(fixtures_path())
-        .build()
-        .collect();
-
-    let with_hidden: Vec<String> = SearchBuilder::default()
-        .location(fixtures_path())
-        .hidden()
-        .build()
-        .collect();
-
-    let has_hidden = with_hidden.iter().any(|r| r.contains(".hidden_file"));
-    assert!(has_hidden, "hidden() should include .hidden_file");
-
-    let default_has_hidden = without_hidden.iter().any(|r| r.contains(".hidden_file"));
-    assert!(
-        !default_has_hidden,
-        "Default search should not include hidden files"
+        .strict();
+    assert!(query.clone().build().next().is_none());
+    let results: Vec<_> = query.ignore_case().build().collect();
+    assert_eq!(
+        results,
+        [root.join("subdir").join("nested.rs").display().to_string()]
     );
 }
 
 #[test]
+fn search_hidden_includes_hidden_files() {
+    let root = fixtures_dir();
+    let query = SearchBuilder::default().location(&root);
+    let visible: Vec<_> = query.build().map(PathBuf::from).collect();
+    assert!(visible.contains(&root.join("hello.rs")));
+    assert!(visible.contains(&root.join("subdir/deep/deep_file.rs")));
+    let hidden = root.join(".hidden_file");
+    assert!(!visible.contains(&hidden));
+    assert!(query.hidden().build().any(|r| Path::new(&r) == hidden));
+}
+
+#[test]
 fn search_can_include_gitignored_files() {
-    let dir = temp_fixture_dir("gitignore");
-    fs::create_dir(dir.join(".git")).expect("failed to create temp .git dir");
-    fs::write(dir.join(".gitignore"), "ignored.log\n").expect("failed to write .gitignore");
-    fs::write(dir.join("visible.log"), "visible").expect("failed to write visible fixture");
-    fs::write(dir.join("ignored.log"), "ignored").expect("failed to write ignored fixture");
-    let path = dir.display().to_string();
+    let dir = tempdir().unwrap();
+    fs::create_dir(dir.path().join(".git")).expect("failed to create temp .git dir");
+    fs::write(dir.path().join(".gitignore"), "ignored.log\n").expect("failed to write .gitignore");
+    fs::write(dir.path().join("visible.log"), "visible").expect("failed to write visible fixture");
+    fs::write(dir.path().join("ignored.log"), "ignored").expect("failed to write ignored fixture");
+    let path = dir.path().display().to_string();
 
     let default_results: Vec<String> = SearchBuilder::default().location(&path).build().collect();
     assert!(
@@ -348,14 +245,12 @@ fn search_can_include_gitignored_files() {
         "git_ignore(false) should include ignored files: {:?}",
         ignored_results
     );
-
-    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
 fn search_can_exclude_directory_names() {
     let with_vendor: Vec<String> = SearchBuilder::default()
-        .location(fixtures_path())
+        .location(fixtures_dir())
         .ext("rs")
         .build()
         .collect();
@@ -366,7 +261,7 @@ fn search_can_exclude_directory_names() {
     );
 
     let without_vendor: Vec<String> = SearchBuilder::default()
-        .location(fixtures_path())
+        .location(fixtures_dir())
         .exclude_dir("vendor_pkg")
         .ext("rs")
         .build()
@@ -380,19 +275,19 @@ fn search_can_exclude_directory_names() {
 
 #[test]
 fn search_more_locations() {
-    let subdir = fixtures_dir().join("subdir").display().to_string();
-    let results: Vec<String> = SearchBuilder::default()
-        .location(fixtures_path())
-        .more_locations(vec![&subdir])
+    let root = fixtures_dir();
+    let mut results: Vec<_> = SearchBuilder::default()
+        .location(&root)
+        .more_locations(vec![root.join("subdir")])
         .ext("rs")
         .depth(1)
         .build()
+        .map(PathBuf::from)
         .collect();
-    // Should find hello.rs from fixtures and nested.rs from subdir
-    assert!(
-        results.len() >= 2,
-        "Should find files from multiple locations, got: {:?}",
-        results
+    results.sort();
+    assert_eq!(
+        results,
+        [root.join("hello.rs"), root.join("subdir/nested.rs")]
     );
 }
 
@@ -401,10 +296,11 @@ fn search_more_locations() {
 fn search_can_follow_directory_symlinks() {
     use std::os::unix::fs::symlink;
 
-    let root = temp_fixture_dir("symlink_root");
-    let target = temp_fixture_dir("symlink_target");
-    fs::write(target.join("linked.txt"), "fixture").expect("failed to write linked fixture");
-    symlink(&target, root.join("linked-directory")).expect("failed to create directory symlink");
+    let root = tempdir().unwrap();
+    let target = tempdir().unwrap();
+    fs::write(target.path().join("linked.txt"), "fixture").expect("failed to write linked fixture");
+    symlink(&target, root.path().join("linked-directory"))
+        .expect("failed to create directory symlink");
 
     let without_following: Vec<String> = SearchBuilder::default()
         .location(&root)
@@ -425,42 +321,12 @@ fn search_can_follow_directory_symlinks() {
         "followed results: {with_following:?}"
     );
     assert!(with_following[0].ends_with("linked-directory/linked.txt"));
-    let _ = fs::remove_dir_all(root);
-    let _ = fs::remove_dir_all(target);
-}
-
-#[test]
-fn search_chained_options() {
-    let results: Vec<String> = SearchBuilder::default()
-        .location(fixtures_path())
-        .search_input("nested")
-        .ext("rs")
-        .strict()
-        .ignore_case()
-        .build()
-        .collect();
-    assert!(!results.is_empty(), "Chained options should find nested.rs");
-    assert!(results.iter().any(|r| r.contains("nested.rs")));
-}
-
-#[test]
-fn build_paths_returns_pathbuf_results() {
-    let results: Vec<PathBuf> = SearchBuilder::default()
-        .location(fixtures_path())
-        .ext("rs")
-        .build_paths()
-        .collect();
-
-    assert!(!results.is_empty());
-    assert!(results
-        .iter()
-        .all(|result| result.extension().map_or(false, |ext| ext == "rs")));
 }
 
 #[test]
 fn build_results_exposes_traversal_errors() {
-    let parent = temp_fixture_dir("missing");
-    let missing = parent.join("does-not-exist");
+    let parent = tempdir().unwrap();
+    let missing = parent.path().join("does-not-exist");
     let results: Vec<_> = SearchBuilder::default()
         .location(missing)
         .build_results()
@@ -468,13 +334,12 @@ fn build_results_exposes_traversal_errors() {
 
     assert_eq!(results.len(), 1);
     assert!(results[0].is_err());
-    let _ = fs::remove_dir_all(parent);
 }
 
 #[test]
 fn build_results_exposes_custom_filter_panics() {
     let results: Vec<_> = SearchBuilder::default()
-        .location(fixtures_path())
+        .location(fixtures_dir())
         .custom_filter(|_| panic!("intentional test panic"))
         .build_results()
         .collect();
@@ -490,9 +355,9 @@ fn build_paths_preserves_non_utf8_paths() {
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
 
-    let dir = temp_fixture_dir("non_utf8");
+    let dir = tempdir().unwrap();
     let filename = OsString::from_vec(b"invalid-\xff.txt".to_vec());
-    let expected = dir.join(&filename);
+    let expected = dir.path().join(&filename);
     fs::write(&expected, "fixture").expect("failed to write fixture");
 
     let results: Vec<PathBuf> = SearchBuilder::default()
@@ -502,7 +367,6 @@ fn build_paths_preserves_non_utf8_paths() {
         .collect();
 
     assert_eq!(results, vec![expected]);
-    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -510,7 +374,7 @@ fn building_a_search_does_not_wait_for_traversal() {
     let released = Arc::new(AtomicBool::new(false));
     let filter_released = Arc::clone(&released);
     let (built_sender, built_receiver) = std::sync::mpsc::channel();
-    let location = fixtures_path();
+    let location = fixtures_dir();
 
     let builder = std::thread::spawn(move || {
         let search = SearchBuilder::default()

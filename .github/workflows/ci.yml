@@ -28,6 +28,10 @@ jobs:
             target: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
     env:
+      # Fresh CI runners don't reuse incremental artifacts or need debug symbols.
+      # Keep debug assertions and overflow checks enabled.
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_BUILD_TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v4
