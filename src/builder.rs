@@ -284,6 +284,8 @@ impl SearchBuilder {
     }
 
     /// Skip regular files larger than this many bytes. Accepts a u64 or [`crate::FileSize`].
+    /// Runs before the filters added with [`Self::filter`] and [`Self::custom_filter`],
+    /// wherever you call it, so it reads metadata even for files they would reject.
     pub fn max_file_size(mut self, size: impl Into<u64>) -> Self {
         self.max_bytes = Some(size.into());
         self
@@ -291,18 +293,26 @@ impl SearchBuilder {
 
     /// Match modification times in the inclusive interval ending at traversal start.
     /// Older directories are still searched for recent entries.
+    /// Runs before the filters added with [`Self::filter`] and [`Self::custom_filter`],
+    /// wherever you call it, so it reads metadata even for entries they would reject.
     pub const fn modified_within(mut self, age: Duration) -> Self {
         self.recent = Some(age);
         self
     }
 
-    /// Add a metadata or custom result filter. See [`crate::FilterExt`].
+    /// Add a metadata or custom result filter. Filters run in the order added.
+    /// See [`crate::FilterExt`] for how that order affects speed and errors.
     pub fn filter(mut self, filter: FilterType) -> Self {
         self.filters.push(filter);
         self
     }
 
     /// Keep entries that satisfy this predicate. The legacy untyped [`Self::build`] also prunes rejected directories.
+    ///
+    /// Filters run in the order added. Put a cheap predicate before size and date
+    /// filters such as [`crate::FilterExt::file_size_greater`], so that entries it
+    /// rejects need no metadata read. Such a predicate can also receive entries
+    /// whose metadata cannot be read.
     pub fn custom_filter<F>(self, f: F) -> Self
     where
         F: Fn(&DirEntry) -> bool + Send + Sync + 'static,

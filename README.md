@@ -49,6 +49,8 @@ for entry in routes.walk()? {
 
 Name methods replace the previous name filter. Extension methods replace the previous extension list. Repeated include globs are alternatives. Exclusions win. Other filters combine with AND.
 
+Custom, size and date filters run in the order you add them. Put a cheap `.custom_filter(...)` before `.file_size_greater(...)` or `.modified_after(...)` so that entries it rejects need no metadata read. This matters most on network drives. `.max_file_size(...)` and `.modified_within(...)` always run before custom filters.
+
 ### Sorting existing results
 
 Use `similarity_sort(&mut paths, query)` for a `Vec<String>` and `similarity_sort_paths` for native paths. If you passed a slice, array or explicit generic argument to `similarity_sort` in 2.2.0, change the function name to `similarity_sort_slice` in 2.2.1.

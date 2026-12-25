@@ -1,5 +1,5 @@
 use rust_search::{
-    similarity_sort, Explanation, FileSize, FilterExt, Search, SearchBuilder, SearchError,
+    similarity_sort, DirEntry, Explanation, FileSize, FilterExt, Search, SearchBuilder, SearchError,
 };
 use std::{
     fs,
@@ -919,4 +919,159 @@ fn filters_check_the_target_of_a_linked_file_root() {
             );
         }
     }
+}
+
+/// Deletes the entry it is given, so that any later metadata read fails.
+fn delete_then(keep: bool) -> impl Fn(&DirEntry) -> bool {
+    move |entry| {
+        fs::remove_file(entry.path()).unwrap();
+        keep
+    }
+}
+
+#[test]
+fn metadata_is_read_only_after_earlier_custom_filters_accept() {
+    for threads in [1, 2] {
+        for keep in [false, true] {
+            // `threads(2)` and Windows read a file root and a child differently.
+            for (root, path) in [("a.txt", "a.txt"), ("sub", "sub/a.txt")] {
+                if keep && cfg!(windows) && root == "sub" {
+                    continue; // The directory listing already holds the metadata.
+                }
+                let d = tree(&[path]);
+                let results: Vec<_> = Search::in_dir(d.path().join(root))
+                    .threads(threads)
+                    .custom_filter(delete_then(keep))
+                    .file_size_greater(FileSize::Byte(0))
+                    .walk()
+                    .unwrap()
+                    .collect();
+                // The accepted entry shows that a read this late cannot succeed.
+                let failed = matches!(
+                    results[..],
+                    [Err(SearchError::Metadata { .. } | SearchError::Walk(_))]
+                );
+                assert!(
+                    if keep { failed } else { results.is_empty() },
+                    "{root} with {threads} threads, keep {keep}: {results:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn metadata_and_custom_filters_run_in_the_order_added() {
+    let d = tree(&["a.txt"]);
+    let file = d.path().join("a.txt");
+    fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+        .unwrap();
+    let kb = FileSize::Kilobyte;
+    for threads in [1, 2] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let n = calls.clone();
+        let count = move |_: &DirEntry| {
+            n.fetch_add(1, Ordering::SeqCst);
+            true
+        };
+        let q = Search::in_dir(d.path()).threads(threads);
+        for (name, q, expected) in [
+            (
+                "custom first",
+                q.clone()
+                    .custom_filter(count.clone())
+                    .file_size_greater(kb(1.0)),
+                1,
+            ),
+            (
+                "size first",
+                q.clone()
+                    .file_size_greater(kb(1.0))
+                    .custom_filter(count.clone()),
+                0,
+            ),
+            // These two guard custom filters from any position.
+            (
+                "max_file_size",
+                q.clone().custom_filter(count.clone()).max_file_size(1_u64),
+                0,
+            ),
+            (
+                "modified_within",
+                q.clone()
+                    .custom_filter(count.clone())
+                    .modified_within(Duration::from_secs(60)),
+                0,
+            ),
+        ] {
+            assert!(q.sorted_paths().unwrap().is_empty(), "{name}");
+            assert_eq!(
+                calls.swap(0, Ordering::SeqCst),
+                expected,
+                "{name} with {threads} threads"
+            );
+        }
+    }
+}
+
+#[test]
+fn metadata_is_read_once_and_its_errors_stop_later_filters() {
+    for threads in [1, 2] {
+        // A second read would fail, because the file is gone by then.
+        let d = tree(&["a.txt"]);
+        let file = d.path().join("a.txt");
+        let found = Search::in_dir(&file)
+            .threads(threads)
+            .max_file_size(5_u64)
+            .custom_filter(delete_then(true))
+            .file_size_equal(FileSize::Byte(5))
+            .modified_after(std::time::SystemTime::UNIX_EPOCH)
+            .sorted_paths();
+        assert_eq!(found.unwrap(), [file]);
+
+        let d = tree(&["a.txt"]);
+        let file = d.path().join("a.txt");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let n = calls.clone();
+        let results: Vec<_> = Search::in_dir(&file)
+            .threads(threads)
+            .custom_filter(delete_then(true))
+            .file_size_equal(FileSize::Byte(5))
+            .custom_filter(move |_| {
+                n.fetch_add(1, Ordering::SeqCst);
+                true
+            })
+            .walk()
+            .unwrap()
+            .collect();
+        assert!(
+            matches!(&results[..], [Err(SearchError::Metadata { path, .. })] if *path == file),
+            "{results:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+// The listing already holds the metadata on Windows.
+#[cfg(unix)]
+#[test]
+fn custom_filters_added_first_see_entries_with_unreadable_metadata() {
+    let d = tree(&["a.txt", "b.txt"]);
+    let files = [d.path().join("a.txt"), d.path().join("b.txt")];
+    let calls = Arc::new(AtomicUsize::new(0));
+    let n = calls.clone();
+    // The first call deletes both files. The second file is already listed.
+    let q = Search::in_dir(d.path()).custom_filter(move |_| {
+        if n.fetch_add(1, Ordering::SeqCst) == 0 {
+            files.iter().for_each(|file| fs::remove_file(file).unwrap());
+        }
+        false
+    });
+    let q = q.file_size_greater(FileSize::Byte(0));
+    assert!(q.sorted_paths().unwrap().is_empty());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
