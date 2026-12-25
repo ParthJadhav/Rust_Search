@@ -253,6 +253,73 @@ fn glob_relative_to_each_root_and_overlapping_paths() {
 }
 
 #[test]
+fn directory_names_and_suffixes_prune_the_same_paths_in_walk_and_explain() {
+    let d = tree(&[
+        "src/cache/a",
+        "src/build/b",
+        "other/build/c",
+        "other/cache",
+        "other/Generated/d",
+        "logs/e",
+        "tmp/f",
+        "keep/g",
+    ]);
+    let root = d.path();
+    let q = Search::in_dir(root)
+        .standard_filters(false)
+        .ignore_case()
+        .exclude_dirs([
+            "cache",
+            "src/build",
+            "generated",
+            "logs/.",
+            "./keep",
+            "cache",
+            "",
+            ".",
+            "..",
+        ])
+        .exclude_glob("TMP");
+    assert_eq!(
+        paths(&q, root),
+        [
+            "keep/g",
+            "other/Generated/d",
+            "other/build/c",
+            "other/cache"
+        ]
+    );
+    for (file, dir) in [
+        ("src/cache/a", "src/cache"),
+        ("src/build/b", "src/build"),
+        ("logs/e", "logs"),
+        ("tmp/f", "tmp"),
+    ] {
+        assert_eq!(q.explain(file).unwrap(), Explanation::Excluded(dir.into()));
+    }
+    assert_eq!(q.explain("other/cache").unwrap(), Explanation::Match);
+}
+
+#[cfg(unix)]
+#[test]
+fn directory_exclusions_distinguish_non_utf8_names() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let d = tempdir().unwrap();
+    let root = d.path();
+    let skip = OsStr::from_bytes(b"dir\xfe");
+    let keep = OsStr::from_bytes(b"dir\xff");
+    for name in [skip, keep] {
+        fs::create_dir(root.join(name)).unwrap();
+        fs::write(root.join(name).join("file"), "").unwrap();
+    }
+    let q = Search::in_dir(root)
+        .exclude_dirs((0..16).map(|i| i.to_string()))
+        .exclude_dir(skip);
+    assert_eq!(q.sorted_paths().unwrap(), [root.join(keep).join("file")]);
+}
+
+#[test]
 fn why_is_a_file_missing() {
     let d = tree(&[
         ".git/HEAD",

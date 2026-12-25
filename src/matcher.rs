@@ -195,22 +195,44 @@ impl Matcher {
 }
 
 pub struct Exclusions {
-    dirs: Vec<std::path::PathBuf>,
+    names: std::collections::HashSet<std::ffi::OsString>,
+    suffixes: Vec<std::path::PathBuf>,
     patterns: GlobSet,
 }
 impl Exclusions {
     fn new(q: &SearchBuilder) -> Result<Self, SearchError> {
-        Ok(Self {
-            dirs: q.excluded_dirs.clone(),
+        use std::path::Component;
+
+        let mut exclusions = Self {
+            names: std::collections::HashSet::new(),
+            suffixes: Vec::new(),
             patterns: globs(&q.excludes, q.insensitive)?,
-        })
+        };
+        for dir in &q.excluded_dirs {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            // Avoid building a hash table for short lists. Only a single
+            // normal component makes ends_with equivalent to file_name.
+            if q.excluded_dirs.len() >= 8 {
+                let mut parts = dir.components();
+                if let (Some(Component::Normal(name)), None) = (parts.next(), parts.next()) {
+                    exclusions.names.insert(name.to_owned());
+                    continue;
+                }
+            }
+            exclusions.suffixes.push(dir.clone());
+        }
+        Ok(exclusions)
     }
+
+    fn excludes_dir(&self, path: &Path) -> bool {
+        (!self.names.is_empty() && path.file_name().map_or(false, |n| self.names.contains(n)))
+            || self.suffixes.iter().any(|d| path.ends_with(d))
+    }
+
     pub(crate) fn excludes(&self, path: &Path, relative: &Path, is_dir: bool) -> bool {
-        (is_dir
-            && self
-                .dirs
-                .iter()
-                .any(|d| !d.as_os_str().is_empty() && path.ends_with(d)))
+        (is_dir && self.excludes_dir(path))
             || (!self.patterns.is_empty() && self.patterns.is_match(relative))
     }
 }
