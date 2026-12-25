@@ -28,7 +28,8 @@ thiserror = "2"
 strsim = "0.11"
 rustversion = "1"
 flume = { version = "0.11.1", default-features = false }
-nucleo-matcher = { version = "0.3.1", optional = true }
+# Recheck snapshot::max_score against the matcher before updating.
+nucleo-matcher = { version = "=0.3.1", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
