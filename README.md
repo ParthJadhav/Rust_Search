@@ -88,7 +88,7 @@ println!("{:?}", query.explain("src/lib.rs")?);
 # Ok::<(), rust_search::SearchError>(())
 ```
 
-- `.hidden()` includes hidden entries. Ignore rules still apply.
+- `.hidden()` includes hidden entries, even files in `.git`. Add `.exclude_dir(".git")` to skip that folder. Ignore rules still apply.
 - `.git_ignore(false)` disables local `.gitignore` rules. Global Git rules, repository excludes and `.ignore` can still hide paths. A `.gitignore` only applies inside a Git repository. In an exported or unpacked copy, list the folders to skip with `.exclude_dirs([...])`.
 - `.standard_filters(false)` switches off the standard hidden and ignore filters, including parent rules. It can expose sensitive paths such as `.env` and `.git`.
 - `.exclude_dir("vendor")` prunes a child directory by name. `.custom_filter(...)` only decides whether to return an entry.
