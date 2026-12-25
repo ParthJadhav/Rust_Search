@@ -56,12 +56,18 @@ jobs:
           cargo +1.68.2 run --locked
           cargo +1.68.2 run --locked --features fuzzy
 
-  quality:
+  rust-1-88:
+    name: Rust 1.88 all targets
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install 1.88.0 --profile minimal
       - run: cargo +1.88.0 check --all-targets --all-features
+
+  quality:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo doc --no-deps --all-features
