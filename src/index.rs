@@ -1,7 +1,6 @@
-//! Records of directories and ignore files that let a snapshot read only what
-//! changed. A record is taken before the walker lists the directory, or it is
-//! too recent to trust, so a change made during a scan is seen by the next one.
-use crate::{search::Visit, CancellationToken, SearchBuilder, SearchError};
+//! Records used for opt-in timestamp reuse. Observe stamps before scanning and
+//! re-read new stamps across a settling interval to reduce missed changes.
+use crate::{search::Visit, CancellationToken, RefreshOutcome, SearchBuilder, SearchError};
 use ignore::gitignore::Gitignore;
 use std::{
     fs,
@@ -10,14 +9,12 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
-/// The coarsest tick of a common filesystem clock. Dates that have held for this
-/// long can't be shared by a later change.
+/// Re-read each new stamp until it has held across typical filesystem ticks.
+/// This reduces collisions, but cannot detect stale metadata.
 const TICK: Duration = Duration::from_secs(2);
-/// How far a file server's clock may be behind when there is no earlier record.
-const SKEW: Duration = Duration::from_secs(60 * 60);
 
 /// Device, inode, `ctime` and `mtime`.
 type Stamp = (u64, u64, i64, i64, i64, i64);
@@ -28,13 +25,14 @@ struct Entry {
     /// `None` for a missing or unreadable path.
     stamp: Option<Stamp>,
     /// When this stamp was first seen, until a later read finds it unchanged
-    /// after [`TICK`]. Uses the monotonic clock, so server clocks don't matter.
+    /// after [`TICK`]. Measured by the local monotonic clock.
     unsettled: Option<Instant>,
 }
 
 /// Everything a scan depended on. Both lists are sorted by path.
-#[derive(Clone, Default)]
 pub struct Index {
+    /// Partial scans must never extend the lifetime of reused rows.
+    full_scan_started: Instant,
     /// Working directory and global Git ignore rules.
     global: String,
     /// Ignore files and repository markers, in the tree and above it.
@@ -74,23 +72,18 @@ impl Entry {
     fn new(path: PathBuf, rule: bool, old: Option<&Index>) -> Self {
         let result = stamp(&path, rule);
         let now = Instant::now();
-        // Zero means that the filesystem doesn't keep `ctime`.
-        let usable = matches!(&result, Ok(s) if s.map_or(true, |s| s.2 != 0));
+        // A rule can legitimately be absent. A visited directory cannot.
+        // Never settle errors or a filesystem's missing (zero) ctime.
+        let usable = matches!(&result, Ok(s) if s.map_or(rule, |s| s.2 != 0));
         let stamp = result.ok().flatten();
-        let unsettled = match old {
-            _ if !usable => Some(now),
-            Some(old) => find(if rule { &old.rules } else { &old.dirs }, &path)
-                .filter(|e| e.stamp == stamp)
-                .map_or(Some(now), |e| {
-                    e.unsettled.filter(|t| now.duration_since(*t) < TICK)
-                }),
-            None => {
-                let clock = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
-                let trusted = clock.unwrap_or_default().saturating_sub(SKEW).as_secs();
-                let recent = |s: Stamp| s.2 > i64::try_from(trusted).unwrap_or(0);
-                stamp.map_or(false, recent).then_some(now)
-            }
-        };
+        // No comparison with wall time, even for apparently old stamps.
+        let unsettled = old
+            .filter(|_| usable)
+            .and_then(|old| find(if rule { &old.rules } else { &old.dirs }, &path))
+            .filter(|e| e.stamp == stamp)
+            .map_or(Some(now), |e| {
+                e.unsettled.filter(|t| now.duration_since(*t) < TICK)
+            });
         Self {
             path,
             stamp,
@@ -153,6 +146,17 @@ pub fn supports(q: &SearchBuilder) -> bool {
         && q.max_bytes.is_none()
         && q.recent.is_none()
         && q.root.is_dir()
+}
+
+impl Default for Index {
+    fn default() -> Self {
+        Self {
+            full_scan_started: Instant::now(),
+            global: String::new(),
+            rules: vec![],
+            dirs: vec![],
+        }
+    }
 }
 
 impl Index {
@@ -313,20 +317,30 @@ fn merge<T>(old: Vec<T>, new: Vec<T>, kept: &[PathBuf], path: fn(&T) -> &Path) -
 pub fn refresh<T>(
     q: &SearchBuilder,
     token: &CancellationToken,
+    max_age: Duration,
     index: &mut Option<Arc<Index>>,
     rows: &mut Vec<T>,
     path: fn(&T) -> &Path,
     scan: impl Fn(Visit) -> Result<Vec<T>, SearchError>,
-) -> Result<(), SearchError> {
+) -> Result<RefreshOutcome, SearchError> {
     let old = index.clone();
     let outside = Index::outside(q, old.as_deref());
-    let known = old.as_ref().filter(|old| !old.lacks(&outside));
-    if let Some((old, keep)) = known.and_then(|old| Some((old, old.unchanged(q, token)?))) {
+    let known = old.as_ref().filter(|old| {
+        outside
+            .full_scan_started
+            .checked_duration_since(old.full_scan_started)
+            .map_or(false, |age| age < max_age)
+            && !old.lacks(&outside)
+    });
+    if let Some((old, keep)) = known.and_then(|old| {
+        let keep = old.unchanged(q, token)?;
+        (!keep.is_empty()).then_some((old, keep))
+    }) {
         if token.is_cancelled() {
             return Err(SearchError::Cancelled);
         }
         if keep.first() == Some(&q.root) {
-            return Ok(());
+            return Ok(RefreshOutcome::Reused);
         }
         // After an error, read everything to report what a full scan would.
         let outside = Index {
@@ -335,14 +349,15 @@ pub fn refresh<T>(
         };
         match record(q, Some(old), keep, outside, &scan) {
             // A new ignore file can also affect the directories that were kept.
-            Ok((new, found, kept)) if !old.lacks(&found) => {
+            Ok((new, found, kept)) if !kept.is_empty() && !old.lacks(&found) => {
                 *rows = merge(std::mem::take(rows), new, &kept, path);
                 *index = Some(Arc::new(Index {
+                    full_scan_started: old.full_scan_started,
                     global: found.global,
                     rules: old.rules.clone(),
                     dirs: merge(old.dirs.clone(), found.dirs, &kept, |e| &e.path),
                 }));
-                return Ok(());
+                return Ok(RefreshOutcome::Reused);
             }
             _ => {}
         }
@@ -350,5 +365,59 @@ pub fn refresh<T>(
     let (new, found, _) = record(q, old.as_ref(), vec![], outside, scan)?;
     *rows = new;
     *index = Some(Arc::new(found));
-    Ok(())
+    Ok(RefreshOutcome::FullScan)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Search, Walk};
+
+    #[test]
+    fn partial_refresh_cannot_extend_reuse_of_stale_rows() {
+        let root = tempfile::tempdir().unwrap();
+        let sub = root.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        let actual = sub.join("actual");
+        fs::write(&actual, "").unwrap();
+        let query = Search::in_dir(root.path()).standard_filters(false);
+        let token = CancellationToken::default();
+        let scan = |visit| {
+            Walk::with_token(&query, 1, false, token.clone(), Some(visit))?
+                .map(|entry| entry.map(ignore::DirEntry::into_path))
+                .collect()
+        };
+
+        // Model a filesystem reporting identical metadata for a renamed file.
+        // The root needs a re-read but the child's stamp appears settled.
+        let mut cached = Index {
+            full_scan_started: Instant::now().checked_sub(Duration::from_secs(3)).unwrap(),
+            ..Index::default()
+        };
+        cached
+            .dirs
+            .push(Entry::new(root.path().join("."), false, None));
+        let mut child = Entry::new(sub.clone(), false, None);
+        assert!(child.unsettled.is_some());
+        child.unsettled = None;
+        cached.dirs.push(child);
+
+        let mut index = Some(Arc::new(cached));
+        let mut rows = vec![sub.join("stale")];
+        let mut run = |seconds| {
+            refresh(
+                &query,
+                &token,
+                Duration::from_secs(seconds),
+                &mut index,
+                &mut rows,
+                PathBuf::as_path,
+                scan,
+            )
+            .unwrap()
+        };
+        assert_eq!(run(60), RefreshOutcome::Reused);
+        assert_eq!(run(2), RefreshOutcome::FullScan);
+        assert_eq!(rows, [actual]);
+    }
 }

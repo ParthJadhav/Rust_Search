@@ -7,6 +7,7 @@ use std::{
     cmp::Reverse,
     collections::BinaryHeap,
     path::{Component, Path, PathBuf},
+    time::Duration,
 };
 
 struct Candidate {
@@ -60,16 +61,26 @@ impl Candidate {
     }
 }
 
+/// How a timestamp-based refresh obtained its results.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use = "reused paths may be stale if the filesystem reports unreliable timestamps"]
+pub enum RefreshOutcome {
+    /// The walker scanned the entire query.
+    FullScan,
+    /// At least one directory was skipped based on its metadata.
+    Reused,
+}
+
 /// An in-memory set of paths for repeated fuzzy queries. Requires the `fuzzy`
 /// feature. Filesystem changes become visible only after [`Self::refresh`] or
-/// [`Self::refresh_changed`].
+/// [`Self::refresh_trusting_timestamps`].
 ///
 /// For overlapping roots, the first containing root determines both the
 /// searchable relative text and the spelling of the returned path.
 pub struct Snapshot {
     query: SearchBuilder,
     rows: Vec<Candidate>,
-    /// Built by the first [`Self::refresh_changed`].
+    /// Built by the first [`Self::refresh_trusting_timestamps`].
     #[cfg(unix)]
     index: Option<std::sync::Arc<crate::index::Index>>,
 }
@@ -163,70 +174,66 @@ impl Snapshot {
         Ok(())
     }
 
-    /// Refresh by reading only the directories whose dates changed. Gives the
-    /// same paths in the same order as [`Self::refresh`], on the terms below.
+    /// Allow reuse of paths based on Unix timestamps for up to `max_age`.
     ///
-    /// The first call reads the whole tree and records the identity and dates of
-    /// each directory and ignore file, so it costs more than [`Self::refresh`].
-    /// Later calls check those records and read the directories that differ,
-    /// along with their parents. Calling [`Self::refresh`] discards the records.
+    /// **Reused results may be stale.** This assumes changes to directory entries,
+    /// permissions and ignore files change their reported `ctime` or `mtime`.
+    /// Cached metadata, coarse or repeated timestamps, clock resets and changes
+    /// to access rules can hide edits or errors, especially on network, virtual
+    /// or FUSE filesystems. Use [`Self::refresh`] whenever freshness matters.
     ///
-    /// **This trusts the filesystem to change a directory's `ctime` or `mtime`
-    /// whenever a name in it changes.** Local Linux and macOS filesystems do. It
-    /// misses changes, without an error, in these cases:
+    /// The first call scans the whole tree and starts recording timestamps.
+    /// New stamps require another scan at least two seconds later before reuse.
+    /// This uses elapsed time, independent of the file server's clock. Later
+    /// calls can skip unchanged subtrees and return [`RefreshOutcome::Reused`].
     ///
-    /// - The filesystem doesn't keep those dates. Some FUSE, network and virtual
-    ///   filesystems don't.
-    /// - A network client answers from cached dates. The change shows up once the
-    ///   cache expires, often within a minute.
-    /// - Two changes get the same date, one before and one after a read. To avoid
-    ///   this, a changed directory is read again until its dates have held for two
-    ///   seconds. The first call has no earlier dates to compare. It accepts those
-    ///   over an hour old, so it relies on a file server's clock being less than an
-    ///   hour behind. Setting a clock back can also repeat a date.
-    /// - Access rules outside the tree change, such as the user's groups.
+    /// At the start of each call, `max_age` is measured from the start of the
+    /// last full scan. Reusing even one directory never resets that clock.
+    /// Expiry forces a full scan, even when all timestamps match. This limits
+    /// reuse within the snapshot, not caching by the filesystem itself.
+    /// [`Duration::ZERO`] or [`Self::refresh`] scans in full and drops the records.
     ///
-    /// Call [`Self::refresh`] where that matters, or now and then as a safeguard.
-    ///
-    /// The whole tree is read again when:
-    ///
-    /// - an ignore file or repository appears, changes or goes away, in the tree or
-    ///   above it, or the global Git ignore rules or the working directory change
-    /// - the root is replaced by another directory
-    /// - any check or read fails
-    /// - the query has several roots, a file root, followed links, or a size, date
-    ///   or custom filter
-    /// - the platform is not Unix
+    /// Changes to tracked ignore rules, root replacement and metadata errors
+    /// also trigger a full scan. Non-Unix platforms, multiple roots, file roots,
+    /// followed links, size, date and custom filters always use a full scan.
     ///
     /// # Errors
     /// As for [`Self::refresh`]. The old snapshot survives a failure.
-    pub fn refresh_changed(&mut self) -> Result<(), SearchError> {
-        self.refresh_changed_cancellable(&CancellationToken::default())
+    pub fn refresh_trusting_timestamps(
+        &mut self,
+        max_age: Duration,
+    ) -> Result<RefreshOutcome, SearchError> {
+        self.refresh_trusting_timestamps_cancellable(max_age, &CancellationToken::default())
     }
 
-    /// As [`Self::refresh_changed`], using a fresh cancellation token.
+    /// As [`Self::refresh_trusting_timestamps`], using a fresh cancellation token.
     ///
     /// # Errors
     /// As for [`Self::refresh_cancellable`]. The old snapshot survives a failure.
-    pub fn refresh_changed_cancellable(
+    pub fn refresh_trusting_timestamps_cancellable(
         &mut self,
+        max_age: Duration,
         token: &CancellationToken,
-    ) -> Result<(), SearchError> {
+    ) -> Result<RefreshOutcome, SearchError> {
         if token.is_cancelled() {
             return Err(SearchError::Cancelled);
         }
         #[cfg(unix)]
-        if crate::index::supports(&self.query) {
+        if !max_age.is_zero() && crate::index::supports(&self.query) {
             return crate::index::refresh(
                 &self.query,
                 token,
+                max_age,
                 &mut self.index,
                 &mut self.rows,
                 |row| &row.path,
                 |visit| self.query.scan(token, Some(visit)),
             );
         }
-        self.refresh_cancellable(token)
+        #[cfg(not(unix))]
+        let _ = max_age;
+        self.refresh_cancellable(token)?;
+        Ok(RefreshOutcome::FullScan)
     }
 
     /// Rank relative paths by fuzzy subsequence match. Matching ignores case.

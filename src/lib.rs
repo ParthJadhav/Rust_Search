@@ -33,6 +33,6 @@ mod index;
 #[cfg(feature = "fuzzy")]
 mod snapshot;
 #[cfg(feature = "fuzzy")]
-pub use snapshot::{Session, Snapshot};
+pub use snapshot::{RefreshOutcome, Session, Snapshot};
 mod diagnostics;
 pub use diagnostics::Explanation;
