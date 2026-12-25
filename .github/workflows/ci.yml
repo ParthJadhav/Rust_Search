@@ -34,7 +34,6 @@ jobs:
       - run: rustup target add ${{ matrix.target }}
       - run: cargo test --no-default-features
       - run: cargo test --all-features
-      - run: cargo check --examples --all-features
 
   compatibility:
     name: Rust 1.68 consumer
