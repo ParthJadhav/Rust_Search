@@ -519,6 +519,39 @@ fn snapshot_rank_edit_cancel_refresh() {
     assert_eq!(index.len(), 9);
 }
 
+#[cfg(feature = "fuzzy")]
+#[test]
+fn session_edits_match_fresh_queries() {
+    let d = tree(&[
+        "use",
+        "user.rs",
+        "src/User Guide.md",
+        "src/users/route.ts",
+        "src/bus/user_route.ts",
+        "docs/café.txt",
+        "docs/cafe.txt",
+        "docs/CAFÉ/use.md",
+    ]);
+    let snapshot = Search::in_dir(d.path()).snapshot().unwrap();
+    let mut session = snapshot.session();
+    let queries = [
+        "", " ", "s", "u", "us", "use", "user", "users", "u r", "usr", "User", "USE", "ser", "/",
+        "caf", "cafe", "café", "CAFÉ", "cafÉ", "é", "md", "zz",
+    ];
+    // A fixed pseudorandom walk, so that queries return in many orders.
+    let mut seed = 1_usize;
+    for _ in 0..3000 {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345) & 0x7fff_ffff;
+        let query = queries[(seed >> 8) % queries.len()];
+        let k = [0, 1, 2, 3, 8, usize::MAX][(seed >> 16) % 6];
+        assert_eq!(
+            session.top_k(query, k),
+            snapshot.top_k(query, k),
+            "{query:?} {k}"
+        );
+    }
+}
+
 #[test]
 fn legacy_signature_and_pattern_operators() {
     let sort: fn(&mut Vec<String>, &str) = similarity_sort;
