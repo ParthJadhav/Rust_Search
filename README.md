@@ -49,7 +49,7 @@ for entry in routes.walk()? {
 
 Name methods replace the previous name filter. Extension methods replace the previous extension list. Repeated include globs are alternatives. Exclusions win. Other filters combine with AND.
 
-Custom, size and date filters run in the order you add them. Put a cheap `.custom_filter(...)` before `.file_size_greater(...)` or `.modified_after(...)` so that entries it rejects need no metadata read. This matters most on network drives. `.max_file_size(...)` and `.modified_within(...)` always run before custom filters.
+By default, size and date filters read metadata before custom result predicates run. On network drives, enable `.defer_metadata(true)` and put a cheap, read-only `.custom_filter(...)` before `.file_size_greater(...)` or `.modified_after(...)`. Entries it rejects skip the read and any error it would have reported. `.max_file_size(...)` and `.modified_within(...)` still run first.
 
 ### Sorting existing results
 

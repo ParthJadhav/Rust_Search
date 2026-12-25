@@ -49,6 +49,7 @@ pub struct SearchBuilder {
     pub(crate) depth: Option<usize>,
     pub(crate) limit: Option<usize>,
     pub(crate) filters: Vec<FilterType>,
+    pub(crate) defer_metadata: bool,
     pub(crate) max_bytes: Option<u64>,
     pub(crate) recent: Option<Duration>,
     pub(crate) hidden: bool,
@@ -77,6 +78,7 @@ impl Default for SearchBuilder {
             depth: None,
             limit: None,
             filters: vec![],
+            defer_metadata: false,
             max_bytes: None,
             recent: None,
             hidden: false,
@@ -284,8 +286,6 @@ impl SearchBuilder {
     }
 
     /// Skip regular files larger than this many bytes. Accepts a u64 or [`crate::FileSize`].
-    /// Runs before the filters added with [`Self::filter`] and [`Self::custom_filter`],
-    /// wherever you call it, so it reads metadata even for files they would reject.
     pub fn max_file_size(mut self, size: impl Into<u64>) -> Self {
         self.max_bytes = Some(size.into());
         self
@@ -293,26 +293,45 @@ impl SearchBuilder {
 
     /// Match modification times in the inclusive interval ending at traversal start.
     /// Older directories are still searched for recent entries.
-    /// Runs before the filters added with [`Self::filter`] and [`Self::custom_filter`],
-    /// wherever you call it, so it reads metadata even for entries they would reject.
     pub const fn modified_within(mut self, age: Duration) -> Self {
         self.recent = Some(age);
         self
     }
 
-    /// Add a metadata or custom result filter. Filters run in the order added.
-    /// See [`crate::FilterExt`] for how that order affects speed and errors.
+    /// Let leading custom predicates reject entries before size or date filters
+    /// read metadata. Disabled by default.
+    ///
+    /// Enable this for cheap, read-only predicates on names or paths, especially
+    /// on network drives. A predicate may then run even if metadata is unreadable.
+    /// Rejected entries skip the read and its errors. If a predicate changes a
+    /// file, later filters may observe the change.
+    ///
+    /// Filters still run in the order added. [`Self::max_file_size`] and
+    /// [`Self::modified_within`] always run first. The legacy untyped
+    /// [`Self::build`] still runs directory predicates during pruning.
+    ///
+    /// ```
+    /// use rust_search::{FileSize, FilterExt, Search};
+    ///
+    /// let reports = Search::in_dir(".")
+    ///     .defer_metadata(true)
+    ///     .custom_filter(|entry| entry.file_name().to_string_lossy().starts_with("report"))
+    ///     .file_size_greater(FileSize::Megabyte(1.0));
+    /// ```
+    pub const fn defer_metadata(mut self, enabled: bool) -> Self {
+        self.defer_metadata = enabled;
+        self
+    }
+
+    /// Add a metadata or custom result filter. See [`crate::FilterExt`].
     pub fn filter(mut self, filter: FilterType) -> Self {
         self.filters.push(filter);
         self
     }
 
     /// Keep entries that satisfy this predicate. The legacy untyped [`Self::build`] also prunes rejected directories.
-    ///
-    /// Filters run in the order added. Put a cheap predicate before size and date
-    /// filters such as [`crate::FilterExt::file_size_greater`], so that entries it
-    /// rejects need no metadata read. Such a predicate can also receive entries
-    /// whose metadata cannot be read.
+    /// See [`Self::defer_metadata`] to skip metadata reads for entries rejected
+    /// by a predicate added before size or date filters.
     pub fn custom_filter<F>(self, f: F) -> Self
     where
         F: Fn(&DirEntry) -> bool + Send + Sync + 'static,

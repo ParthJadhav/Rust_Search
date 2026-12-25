@@ -81,20 +81,7 @@ fn metadata(entry: &DirEntry) -> Result<Metadata, crate::SearchError> {
     Ok(entry.metadata()?)
 }
 
-// Read metadata on first use and keep it for the filters that follow.
-fn cached<'a>(
-    slot: &'a mut Option<Metadata>,
-    entry: &DirEntry,
-) -> Result<&'a Metadata, crate::SearchError> {
-    match slot {
-        Some(found) => Ok(found),
-        empty => Ok(empty.insert(metadata(entry)?)),
-    }
-}
-
-// Filters run in the order added. The size cap and age limit come first because
-// callers rely on them to guard expensive predicates. Metadata is read at most
-// once, so a custom filter that rejects an entry saves the reads after it.
+// Metadata is fetched at most once, and only after cheap name/type checks.
 // Set `skip_custom` when pruning already ran the custom predicates on this entry.
 pub fn matches_all(
     entry: &DirEntry,
@@ -102,30 +89,48 @@ pub fn matches_all(
     now: SystemTime,
     skip_custom: bool,
 ) -> Result<bool, crate::SearchError> {
-    let mut meta = None;
+    let mut filters = query.filters.as_slice();
     let size = query
         .max_bytes
         .filter(|_| entry.file_type().map_or(false, |t| t.is_file()));
-    if let Some(n) = size {
-        if cached(&mut meta, entry)?.len() > n {
-            return Ok(false);
+
+    // By default, a failed metadata read must still stop custom callbacks.
+    // With deferral, consume only leading predicates. The size cap and age
+    // limit always take precedence, regardless of builder call order.
+    if query.defer_metadata && !skip_custom && size.is_none() && query.recent.is_none() {
+        while let Some((FilterType::Custom(f), rest)) = filters.split_first() {
+            if !f.apply(entry)? {
+                return Ok(false);
+            }
+            filters = rest;
         }
     }
-    if let Some(age) = query.recent {
-        if !is_recent(entry, cached(&mut meta, entry)?, age, now)? {
+
+    let needs_meta = size.is_some()
+        || query.recent.is_some()
+        || filters.iter().any(|f| !matches!(f, FilterType::Custom(_)));
+    let metadata = needs_meta.then(|| metadata(entry)).transpose()?;
+    if let Some(m) = &metadata {
+        if size.map_or(false, |n| m.len() > n) {
             return Ok(false);
         }
+        if let Some(age) = query.recent {
+            if !is_recent(entry, m, age, now)? {
+                return Ok(false);
+            }
+        }
     }
-    for filter in &query.filters {
-        let keep = match filter {
-            FilterType::Custom(f) => skip_custom || f.apply(entry)?,
-            FilterType::Created(order, t) => {
-                timestamp(entry, cached(&mut meta, entry)?.created())?.cmp(t) == *order
+    for filter in filters {
+        let keep = match (filter, metadata.as_ref()) {
+            (FilterType::Custom(f), _) => skip_custom || f.apply(entry)?,
+            (FilterType::Created(order, t), Some(m)) => {
+                timestamp(entry, m.created())?.cmp(t) == *order
             }
-            FilterType::Modified(order, t) => {
-                timestamp(entry, cached(&mut meta, entry)?.modified())?.cmp(t) == *order
+            (FilterType::Modified(order, t), Some(m)) => {
+                timestamp(entry, m.modified())?.cmp(t) == *order
             }
-            FilterType::FileSize(order, n) => cached(&mut meta, entry)?.len().cmp(n) == *order,
+            (FilterType::FileSize(order, n), Some(m)) => m.len().cmp(n) == *order,
+            _ => unreachable!("metadata filters require metadata"),
         };
         if !keep {
             return Ok(false);
@@ -168,25 +173,11 @@ impl From<FileSize> for u64 {
     }
 }
 
-/// import this trait to filter files
+/// Add size, date and custom filters in evaluation order.
 ///
-/// Filters run in the order you add them and stop at the first rejection. Size
-/// and date filters read the entry's metadata, once per entry and only when the
-/// first of them runs. Put a cheap [`Self::custom_filter`] before them to skip
-/// that read for the entries it rejects, which matters most on network drives.
-/// Put size and date filters first when the custom filter is the expensive one.
-/// ```rust
-/// use rust_search::{FileSize, FilterExt, Search};
-///
-/// // Reads metadata only for names that start with "report".
-/// let large_reports = Search::in_dir(".")
-///     .custom_filter(|entry| entry.file_name().to_string_lossy().starts_with("report"))
-///     .file_size_greater(FileSize::Megabyte(1.0));
-/// # drop(large_reports);
-/// ```
-///
-/// A failed read is an error only for entries that reach a size or date filter.
-/// A custom filter added before them also runs on entries with unreadable metadata.
+/// Filters stop at the first rejection. By default, any required metadata is
+/// read before evaluating them. See [`SearchBuilder::defer_metadata`] to let
+/// leading custom predicates reject entries before that read.
 pub trait FilterExt {
     /// files created before `t`: [`SystemTime`]
     fn created_before(self, t: SystemTime) -> Self;
@@ -206,8 +197,7 @@ pub trait FilterExt {
     fn file_size_equal(self, size: FileSize) -> Self;
     /// Files greater than the supplied [`FileSize`].
     fn file_size_greater(self, size: FileSize) -> Self;
-    /// Custom filter that exposes the [`DirEntry`] directly. Its position among
-    /// the other filters matters. See [`FilterExt`].
+    /// Custom filter that exposes the [`DirEntry`] directly.
     /// ```rust
     /// use rust_search::SearchBuilder;
     ///
@@ -259,5 +249,54 @@ impl FilterExt for SearchBuilder {
     }
     fn custom_filter(self, f: FilterFn) -> Self {
         self.filter(FilterType::custom(f))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Search, SearchError};
+    use std::sync::Mutex;
+
+    #[test]
+    fn only_deferred_predicates_can_reject_an_unreadable_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("gone");
+        fs::write(&file, "hello").unwrap();
+        let entry = Search::in_dir(&file)
+            .walk()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        fs::remove_file(&file).unwrap();
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let first = calls.clone();
+        let second = calls.clone();
+        let query = Search::in_dir(&file)
+            .custom_filter(move |_| {
+                first.lock().unwrap().push("accept");
+                true
+            })
+            .custom_filter(move |_| {
+                second.lock().unwrap().push("reject");
+                false
+            })
+            .file_size_equal(FileSize::Byte(5));
+        let check = |q: &SearchBuilder| matches_all(&entry, q, SystemTime::now(), false);
+        assert!(matches!(check(&query), Err(SearchError::Metadata { path, .. }) if path == file));
+        let deferred = query.defer_metadata(true);
+        assert!(matches!(
+            check(&deferred.clone().max_file_size(10_u64)),
+            Err(SearchError::Metadata { .. })
+        ));
+        assert!(matches!(
+            check(&deferred.clone().modified_within(Duration::ZERO)),
+            Err(SearchError::Metadata { .. })
+        ));
+        assert!(calls.lock().unwrap().is_empty());
+        assert!(!check(&deferred).unwrap());
+        assert_eq!(*calls.lock().unwrap(), ["accept", "reject"]);
     }
 }
