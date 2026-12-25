@@ -89,7 +89,7 @@ println!("{:?}", query.explain("src/lib.rs")?);
 ```
 
 - `.hidden()` includes hidden entries. Ignore rules still apply.
-- `.git_ignore(false)` disables local `.gitignore` rules. Global Git rules, repository excludes and `.ignore` can still hide paths. `.gitignore` rules need a Git repository at or above the root. In an exported or unpacked copy, list the folders to skip with `.exclude_dirs([...])`.
+- `.git_ignore(false)` disables local `.gitignore` rules. Global Git rules, repository excludes and `.ignore` can still hide paths. A `.gitignore` only applies inside a Git repository. In an exported or unpacked copy, list the folders to skip with `.exclude_dirs([...])`.
 - `.standard_filters(false)` switches off the standard hidden and ignore filters, including parent rules. It can expose sensitive paths such as `.env` and `.git`.
 - `.exclude_dir("vendor")` prunes a child directory by name. `.custom_filter(...)` only decides whether to return an entry.
 - `explain` diagnoses an existing relative path under the first root, independently of result limits. It can run your custom predicates.
