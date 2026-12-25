@@ -1,7 +1,10 @@
 //! Include globs prune the walk. Results must stay those of a full walk.
 use globset::{GlobBuilder, GlobSetBuilder};
 use rust_search::{Explanation, Search, SearchBuilder, SearchError};
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 use tempfile::{tempdir, TempDir};
 
 /// Every directory gets a malformed ignore file, so reading it yields an error.
@@ -117,13 +120,11 @@ fn matching_directories_are_returned() {
     let query = untyped
         .glob("{src,tests}/**/*.rs")
         .custom_filter(|entry| entry.file_name() != "deep");
-    let mut found: Vec<_> = query.build().collect();
+    // Compare paths, since the strings contain backslashes on Windows.
+    let mut found: Vec<_> = query.build().map(PathBuf::from).collect();
     found.sort();
     let expected = ["src/lib.rs", "tests/a.rs", "tests/data/b.rs"];
-    assert_eq!(
-        found,
-        expected.map(|path| root.join(path).to_string_lossy().into_owned())
-    );
+    assert_eq!(found, expected.map(|path| root.join(path)));
 }
 
 #[test]
