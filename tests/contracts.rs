@@ -143,6 +143,35 @@ fn literals_patterns_and_failures() {
 }
 
 #[test]
+fn reused_name_regex_respects_each_clone_and_sees_new_files() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<SearchBuilder>();
+
+    let d = tree(&["Index.rs", "other.rs"]);
+    let root = d.path();
+    let query = Search::in_dir(root).name_regex(r"index\.rs$");
+    let folded = query.clone().ignore_case();
+    assert_eq!(folded.explain("Index.rs").unwrap(), Explanation::Match);
+    assert!(paths(&query, root).is_empty());
+    assert_eq!(paths(&folded, root), ["Index.rs"]);
+
+    fs::write(root.join("myindex.rs"), "").unwrap();
+    let strict = query.clone().strict().extensions(["rs"]);
+    assert_eq!(paths(&strict, root), ["myindex.rs"]);
+    assert_eq!(query.explain("Index.rs").unwrap(), Explanation::Filtered);
+    assert_eq!(paths(&query, root), ["myindex.rs"]);
+
+    let invalid = query.name_regex("[");
+    assert!(matches!(invalid.walk(), Err(SearchError::Regex(_))));
+    assert!(matches!(
+        invalid.explain("Index.rs"),
+        Err(SearchError::Regex(_))
+    ));
+    assert_eq!(paths(&invalid.name_regex("^other"), root), ["other.rs"]);
+    assert_eq!(paths(&folded, root), ["Index.rs", "myindex.rs"]);
+}
+
+#[test]
 fn multi_part_extensions_match_the_end_of_the_filename() {
     let d = tree(&[
         ".tar.gz",
