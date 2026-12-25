@@ -12,7 +12,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// A cloneable, one-way cancellation handle. Create a fresh handle for each query.
@@ -118,6 +118,9 @@ impl Default for SearchResults {
 type Item = Result<DirEntry, SearchError>;
 const CHECK: Duration = Duration::from_millis(20);
 const QUEUE: usize = 256;
+/// Spend no longer than this looking for file roots. It is how long an idle
+/// worker sleeps, so a longer check would cost more than it saves.
+const ROOT_CHECK: Duration = Duration::from_millis(1);
 
 pub fn walker(q: &SearchBuilder) -> WalkBuilder {
     let mut walker = WalkBuilder::new(&q.root);
@@ -166,10 +169,13 @@ impl Serial {
     }
 }
 
+/// If every one of `file_roots` is a file, the walk uses a single worker.
+/// `None` keeps the configured worker count.
 fn parallel(
-    walker: WalkBuilder,
+    mut walker: WalkBuilder,
     matcher: Matcher,
     stop: Stop,
+    file_roots: Option<Vec<PathBuf>>,
 ) -> Result<Receiver<Item>, SearchError> {
     let (tx, rx) = flume::bounded(QUEUE);
     std::thread::Builder::new()
@@ -190,6 +196,17 @@ fn parallel(
                     Err(SendTimeoutError::Timeout(value)) => item = value,
                 }
             };
+            // Check on this thread, since a stalled filesystem must not block the
+            // caller. Like the walker, `is_file` follows a root that is a link.
+            if let Some(roots) = file_roots {
+                let start = Instant::now();
+                if roots
+                    .iter()
+                    .all(|root| start.elapsed() < ROOT_CHECK && root.is_file())
+                {
+                    walker.threads(1);
+                }
+            }
             let run = || {
                 walker.build_parallel().run(|| {
                     Box::new(|result| {
@@ -321,7 +338,19 @@ impl Walk {
                 })))
             } else {
                 builder.threads(threads);
-                Some(Source::Parallel(parallel(builder, matcher, stop.clone())?))
+                // Files give extra workers nothing to share, yet each sleeps
+                // before it notices. Custom predicates can be slow, so several
+                // roots still run them side by side.
+                let one_may_do =
+                    q.threads.is_none() && (q.extra.is_empty() || !q.filters.iter().any(is_custom));
+                let file_roots =
+                    one_may_do.then(|| std::iter::once(&q.root).chain(&q.extra).cloned().collect());
+                Some(Source::Parallel(parallel(
+                    builder,
+                    matcher,
+                    stop.clone(),
+                    file_roots,
+                )?))
             }
         };
         Ok(Self {

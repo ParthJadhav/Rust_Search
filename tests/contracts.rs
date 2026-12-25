@@ -920,3 +920,171 @@ fn filters_check_the_target_of_a_linked_file_root() {
         }
     }
 }
+
+// `threads(0)` keeps the automatic worker count, so it is the reference for
+// searches that leave `threads` unset. Those are lazy on musl.
+fn assert_same_as_automatic_threads(name: &str, query: &SearchBuilder) -> Vec<String> {
+    let reference = if cfg!(target_env = "musl") { 1 } else { 0 };
+    let run = |q: SearchBuilder| {
+        let mut items: Vec<_> = q
+            .build_results()
+            .map(|r| match r {
+                Ok(path) => path.to_string_lossy().into_owned(),
+                Err(error) => format!("error: {error}"),
+            })
+            .collect();
+        items.sort_unstable();
+        items
+    };
+    let items = run(query.clone());
+    assert_eq!(items, run(query.clone().threads(reference)), "{name}");
+    items
+}
+
+#[test]
+fn file_roots_give_the_same_results_with_default_threads() {
+    let d = tree(&["a.rs", "b.txt", ".hidden", "ignored.log", "dir/child.rs"]);
+    let root = d.path();
+    fs::write(root.join(".ignore"), "*.log\n").unwrap();
+    let at = |name: &str| root.join(name);
+    let show = |name: &str| at(name).to_string_lossy().into_owned();
+    let same = assert_same_as_automatic_threads;
+
+    let one = Search::in_dir(at("a.rs"));
+    assert_eq!(same("one file", &one), [show("a.rs")]);
+    for name in [".hidden", "ignored.log"] {
+        assert_eq!(same(name, &Search::in_dir(at(name))), [show(name)]);
+    }
+
+    let several = one.clone().also_in(at("b.txt")).also_in(at("ignored.log"));
+    assert_eq!(same("several files", &several).len(), 3);
+    assert_eq!(
+        same("extension", &several.clone().extensions(["rs"])).len(),
+        1
+    );
+    assert_eq!(same("size", &several.clone().max_file_size(4_u64)).len(), 0);
+    assert_eq!(same("limit 0", &several.clone().limit(0)).len(), 0);
+    assert_eq!(several.clone().limit(1).build_results().count(), 1);
+    assert_eq!(same("depth 0", &several.clone().depth(0)).len(), 3);
+    assert_eq!(same("min depth", &several.clone().min_depth(1)).len(), 0);
+    assert_eq!(same("directories", &several.directories()).len(), 0);
+
+    // Repeats keep one result, in whichever spelling arrives first. On Unix a
+    // spelling with `..` counts as another path.
+    let repeats = one.clone().also_in(at("a.rs")).also_in(at("./a.rs"));
+    assert_eq!(repeats.build().count(), 1);
+    let parent = one.clone().also_in(at("dir/../a.rs"));
+    assert_eq!(parent.build().count(), if cfg!(windows) { 1 } else { 2 });
+
+    let mixed = one.clone().also_in(at("dir"));
+    assert_eq!(
+        same("file and directory", &mixed),
+        [
+            show("a.rs"),
+            at("dir").join("child.rs").to_string_lossy().into_owned()
+        ]
+    );
+    assert_eq!(same("directory", &Search::in_dir(at("dir"))).len(), 1);
+
+    let missing = same("missing", &Search::in_dir(at("missing")));
+    assert_eq!(missing.len(), 1);
+    assert!(missing[0].starts_with("error: "));
+    let partly = same("file and missing", &one.also_in(at("missing")));
+    assert_eq!(partly, [show("a.rs"), missing[0].clone()]);
+
+    let untyped = SearchBuilder::default().location(at("a.rs"));
+    assert_eq!(same("untyped", &untyped), [show("a.rs")]);
+    assert_eq!(untyped.build().collect::<Vec<_>>(), [show("a.rs")]);
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_file_roots_give_the_same_results_with_default_threads() {
+    use std::os::unix::fs::symlink;
+    let d = tree(&["dir/child.rs"]);
+    let at = |name: &str| d.path().join(name);
+    fs::write(at("big.txt"), vec![0; 8 * 1024]).unwrap();
+    for (target, link) in [
+        ("big.txt", "to-file"),
+        ("to-file", "to-link"),
+        ("dir", "to-dir"),
+        ("missing", "broken"),
+    ] {
+        symlink(at(target), at(link)).unwrap();
+    }
+    let kb = FileSize::Kilobyte;
+    for follow in [false, true] {
+        for name in ["to-file", "to-link", "to-dir", "broken"] {
+            let q = Search::in_dir(at(name)).follow_links(follow);
+            let items = assert_same_as_automatic_threads(name, &q);
+            if name != "broken" {
+                assert_eq!(items.len(), 1, "{name}");
+                assert!(!items[0].starts_with("error: "), "{name}");
+            }
+            assert_same_as_automatic_threads(name, &q.clone().files_and_directories());
+            assert_same_as_automatic_threads(name, &q.also_in(at("big.txt")));
+        }
+        // Size filters see the target, not the link.
+        let q = Search::in_dir(at("to-file")).follow_links(follow);
+        for (q, found) in [
+            (q.clone().file_size_equal(kb(8.0)), 1),
+            (q.clone().max_file_size(kb(4.0)), 0),
+            (q.clone().modified_within(Duration::from_secs(3600)), 1),
+        ] {
+            assert_eq!(assert_same_as_automatic_threads("filter", &q).len(), found);
+        }
+    }
+}
+
+#[test]
+fn file_root_filters_stay_in_the_background_and_catch_panics() {
+    let d = tree(&["a.rs", "b.rs"]);
+    let q = Search::in_dir(d.path().join("a.rs"));
+    let threads = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&threads);
+    let logged = q.clone().custom_filter(move |_| {
+        log.lock().unwrap().push(std::thread::current().id());
+        true
+    });
+    assert_eq!(logged.build().count(), 1);
+    let threads = threads.lock().unwrap();
+    assert_eq!(threads.len(), 1);
+    let lazy = cfg!(all(target_os = "linux", target_env = "musl"));
+    assert_eq!(threads[0] == std::thread::current().id(), lazy);
+
+    for q in [q.clone(), q.also_in(d.path().join("b.rs"))] {
+        let q = q.custom_filter(|_| panic!("expected test panic"));
+        let mut results = q.build_results();
+        assert!(matches!(
+            results.next(),
+            Some(Err(SearchError::FilterPanicked))
+        ));
+        assert!(results.next().is_none());
+        assert_eq!(q.build().count(), 0);
+    }
+}
+
+// Two predicates that each wait for the other finish only when they overlap.
+#[cfg(not(all(target_os = "linux", target_env = "musl")))]
+#[test]
+fn slow_filters_on_several_file_roots_run_in_parallel() {
+    if std::thread::available_parallelism().map_or(1, |n| n.get()) < 2 {
+        return;
+    }
+    let d = tree(&["a.rs", "b.rs"]);
+    let started = AtomicUsize::new(0);
+    let q = Search::in_dir(d.path().join("a.rs"))
+        .also_in(d.path().join("b.rs"))
+        .custom_filter(move |_| {
+            started.fetch_add(1, Ordering::SeqCst);
+            let begin = std::time::Instant::now();
+            while started.load(Ordering::SeqCst) < 2 {
+                if begin.elapsed() > Duration::from_secs(10) {
+                    return false;
+                }
+                std::thread::yield_now();
+            }
+            true
+        });
+    assert_eq!(q.build().count(), 2);
+}
