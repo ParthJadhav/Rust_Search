@@ -375,6 +375,42 @@ fn explain_nested_rules_and_predicates() {
     );
 }
 
+#[test]
+fn explain_in_a_wide_directory_agrees_with_a_lazy_walk() {
+    let d = tree(&["packages/app/src/x.rs", "packages/app/build/out.rs"]);
+    let root = d.path();
+    for i in 0..48 {
+        fs::create_dir(root.join(format!("packages/sibling{i}"))).unwrap();
+    }
+    let rules = root.join("packages/app/.ignore");
+    fs::write(&rules, "build/\n").unwrap();
+    for base in [root.to_owned(), root.join("packages")] {
+        let q = Search::in_dir(&base);
+        let lazy = q.clone().threads(1);
+        for name in ["packages/app/src/x.rs", "packages/app/build/out.rs"] {
+            let path = root.join(name);
+            let relative = path.strip_prefix(&base).unwrap();
+            assert_eq!(
+                q.explain(relative).unwrap(),
+                lazy.explain(relative).unwrap()
+            );
+        }
+    }
+
+    fs::write(&rules, "build/\n{x\n").unwrap();
+    let q = Search::in_dir(root);
+    let path = "packages/app/src/x.rs";
+    let lazy = q.clone().threads(1);
+    assert_eq!(
+        q.explain(path).unwrap_err().to_string(),
+        lazy.explain(path).unwrap_err().to_string()
+    );
+    assert_eq!(
+        q.exclude_dir("app").explain(path).unwrap(),
+        Explanation::Excluded("packages/app".into())
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn explain_links_under_a_linked_root() {

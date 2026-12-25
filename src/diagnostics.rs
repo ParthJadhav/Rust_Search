@@ -32,6 +32,11 @@ impl SearchBuilder {
     /// ancestors and runs result predicates on the requested entry only.
     /// Additional roots and the result limit are ignored.
     ///
+    /// On Unix, a nested path in a wide directory may use one worker to
+    /// avoid opening sibling directories. Use [`threads(1)`](Self::threads) to
+    /// keep traversal on the calling thread. Custom predicates always run
+    /// on the calling thread.
+    ///
     /// # Errors
     /// Returns errors for invalid input, unreadable paths or failed predicates.
     pub fn explain(&self, relative: impl AsRef<Path>) -> Result<Explanation, SearchError> {
@@ -113,6 +118,36 @@ impl SearchBuilder {
     }
 }
 
+/// A high link count can indicate many immediate subdirectories (each has
+/// a `..` link). It's only a performance hint. Probe at most the root and
+/// the first component, so the cost is bounded even on very deep paths.
+#[cfg(unix)]
+fn wide_directory(root: &Path, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    const MIN_LINKS: u64 = 32 + 2;
+    let Ok(metadata) = root.symlink_metadata() else {
+        return false;
+    };
+    if !metadata.is_dir() {
+        return false;
+    }
+    if metadata.nlink() >= MIN_LINKS {
+        return true;
+    }
+    let Some(first) = path.strip_prefix(root).ok().and_then(|p| p.iter().next()) else {
+        return false;
+    };
+    root.join(first)
+        .symlink_metadata()
+        .map_or(false, |m| m.is_dir() && m.nlink() >= MIN_LINKS)
+}
+
+#[cfg(not(unix))]
+const fn wide_directory(_root: &Path, _path: &Path) -> bool {
+    false
+}
+
 /// The serial walker opens sibling directories before checking the filter.
 /// The parallel walker filters first. With only one accepted path, each parent
 /// is visited before its child, and a single worker never waits for other work.
@@ -127,6 +162,23 @@ fn on_path(
         builder.standard_filters(false);
     }
     let check = path.to_owned();
+    // Stay lazy unless there is evidence that skipping sibling opens will
+    // pay for the worker and the full listing. Keep the serial entry type
+    // for custom predicates and its error order for loops and device checks.
+    if depth == 1
+        || query.follow
+        || query.same_fs
+        || query.threads == Some(1)
+        || !query.filters.is_empty()
+        || !wide_directory(&query.root, path)
+    {
+        return Box::new(
+            builder
+                .max_depth(Some(depth))
+                .filter_entry(move |entry| check.starts_with(entry.path()))
+                .build(),
+        );
+    }
     let exclusions = matcher
         .filter(|_| !query.excluded_dirs.is_empty() || !query.excludes.is_empty())
         .map(|m| m.exclusions.clone());
@@ -144,16 +196,8 @@ fn on_path(
             })
     });
 
-    // Stay lazy for direct children: a parallel walk lists the entire directory.
-    // Link loops and device boundaries can also produce errors in a different
-    // order depending on which siblings the walker inspects.
-    if depth == 1 || query.follow || query.same_fs {
-        return Box::new(builder.build());
-    }
-
     let entries = Mutex::new(Vec::new());
-    // Starting the worker can panic. Keep user predicates on the caller's
-    // thread, outside this guard, where explain normally evaluates them.
+    // Starting the worker can panic. Fall back to the lazy walk in that case.
     let walked = catch_unwind(AssertUnwindSafe(|| {
         builder.threads(1).build_parallel().run(|| {
             Box::new(|entry| {
