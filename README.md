@@ -55,7 +55,7 @@ Use `similarity_sort(&mut paths, query)` for a `Vec<String>` and `similarity_sor
 
 ## Search as someone types
 
-Enable the optional matcher with `cargo add rust_search --features fuzzy` on 2.2. A snapshot reads paths once and holds them in memory. A session reuses matches while an ASCII query grows. Each edit ranks the surviving paths, including matches outside the previous top five. Paths that cannot reach the top `k` are skipped without scoring, so ask for only as many as you show.
+Enable the optional matcher with `cargo add rust_search --features fuzzy` on 2.2. A snapshot reads paths once and holds them in memory. A session reuses matches while an ASCII query grows. Each edit ranks the surviving paths, including matches outside the previous top five. For ASCII queries and paths, asking for only as many results as you show lets the matcher skip paths that cannot reach the top `k`.
 
 ```rust
 # #[cfg(feature = "fuzzy")] {
