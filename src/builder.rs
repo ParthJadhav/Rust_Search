@@ -49,6 +49,7 @@ pub struct SearchBuilder {
     pub(crate) depth: Option<usize>,
     pub(crate) limit: Option<usize>,
     pub(crate) filters: Vec<FilterType>,
+    pub(crate) defer_metadata: bool,
     pub(crate) max_bytes: Option<u64>,
     pub(crate) recent: Option<Duration>,
     pub(crate) hidden: bool,
@@ -77,6 +78,7 @@ impl Default for SearchBuilder {
             depth: None,
             limit: None,
             filters: vec![],
+            defer_metadata: false,
             max_bytes: None,
             recent: None,
             hidden: false,
@@ -296,6 +298,31 @@ impl SearchBuilder {
         self
     }
 
+    /// Let leading custom predicates reject entries before size or date filters
+    /// read metadata. Disabled by default.
+    ///
+    /// Enable this for cheap, read-only predicates on names or paths, especially
+    /// on network drives. A predicate may then run even if metadata is unreadable.
+    /// Rejected entries skip the read and its errors. If a predicate changes a
+    /// file, later filters may observe the change.
+    ///
+    /// Filters still run in the order added. [`Self::max_file_size`] and
+    /// [`Self::modified_within`] always run first. The legacy untyped
+    /// [`Self::build`] still runs directory predicates during pruning.
+    ///
+    /// ```
+    /// use rust_search::{FileSize, FilterExt, Search};
+    ///
+    /// let reports = Search::in_dir(".")
+    ///     .defer_metadata(true)
+    ///     .custom_filter(|entry| entry.file_name().to_string_lossy().starts_with("report"))
+    ///     .file_size_greater(FileSize::Megabyte(1.0));
+    /// ```
+    pub const fn defer_metadata(mut self, enabled: bool) -> Self {
+        self.defer_metadata = enabled;
+        self
+    }
+
     /// Add a metadata or custom result filter. See [`crate::FilterExt`].
     pub fn filter(mut self, filter: FilterType) -> Self {
         self.filters.push(filter);
@@ -303,6 +330,8 @@ impl SearchBuilder {
     }
 
     /// Keep entries that satisfy this predicate. The legacy untyped [`Self::build`] also prunes rejected directories.
+    /// See [`Self::defer_metadata`] to skip metadata reads for entries rejected
+    /// by a predicate added before size or date filters.
     pub fn custom_filter<F>(self, f: F) -> Self
     where
         F: Fn(&DirEntry) -> bool + Send + Sync + 'static,

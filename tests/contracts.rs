@@ -618,7 +618,7 @@ fn custom_denials_prune_on_either_side_of_a_size_filter() {
         fs::write(path, vec![0; 1_048_577]).unwrap();
     }
     for threads in [1, 2] {
-        for custom_first in [true, false] {
+        for (custom_first, defer) in [(true, false), (false, false), (true, true), (false, true)] {
             let seen = Arc::new(Mutex::new(vec![]));
             let log = seen.clone();
             let deny = move |q: SearchBuilder| {
@@ -628,7 +628,10 @@ fn custom_denials_prune_on_either_side_of_a_size_filter() {
                 })
             };
             let size = |q: SearchBuilder| q.file_size_greater(FileSize::Megabyte(1.0));
-            let q = SearchBuilder::default().location(d.path()).threads(threads);
+            let q = SearchBuilder::default()
+                .location(d.path())
+                .threads(threads)
+                .defer_metadata(defer);
             let q = if custom_first {
                 size(deny(q))
             } else {
@@ -918,5 +921,48 @@ fn filters_check_the_target_of_a_linked_file_root() {
                 "{name} with {threads} threads"
             );
         }
+    }
+}
+
+#[test]
+fn metadata_is_read_before_custom_filters_unless_deferred() {
+    for threads in [1, 2] {
+        let d = tree(&["a.txt"]);
+        let file = d.path().join("a.txt");
+        let q = Search::in_dir(&file)
+            .threads(threads)
+            .custom_filter(|entry| {
+                fs::remove_file(entry.path()).unwrap();
+                true
+            })
+            .file_size_equal(FileSize::Byte(5));
+
+        // The default uses the original size even if a predicate deletes the file.
+        assert_eq!(q.sorted_paths().unwrap(), std::slice::from_ref(&file));
+        fs::write(&file, "hello").unwrap();
+        assert!(matches!(
+            q.defer_metadata(true).sorted_paths(),
+            Err(SearchError::Metadata { path, .. }) if path == file
+        ));
+    }
+}
+
+#[test]
+fn deferred_filters_reuse_the_first_metadata_read() {
+    for threads in [1, 2] {
+        let d = tree(&["a.txt"]);
+        let file = d.path().join("a.txt");
+        let found = Search::in_dir(&file)
+            .threads(threads)
+            .defer_metadata(true)
+            .custom_filter(|_| true)
+            .file_size_equal(FileSize::Byte(5))
+            .custom_filter(|entry| {
+                fs::remove_file(entry.path()).unwrap();
+                true
+            })
+            .modified_after(std::time::SystemTime::UNIX_EPOCH)
+            .sorted_paths();
+        assert_eq!(found.unwrap(), [file]);
     }
 }

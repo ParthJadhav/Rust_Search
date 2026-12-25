@@ -49,6 +49,8 @@ for entry in routes.walk()? {
 
 Name methods replace the previous name filter. Extension methods replace the previous extension list. Repeated include globs are alternatives. Exclusions win. Other filters combine with AND.
 
+By default, size and date filters read metadata before custom result predicates run. On network drives, enable `.defer_metadata(true)` and put a cheap, read-only `.custom_filter(...)` before `.file_size_greater(...)` or `.modified_after(...)`. Entries it rejects skip the read and any error it would have reported. `.max_file_size(...)` and `.modified_within(...)` still run first.
+
 ### Sorting existing results
 
 Use `similarity_sort(&mut paths, query)` for a `Vec<String>` and `similarity_sort_paths` for native paths. If you passed a slice, array or explicit generic argument to `similarity_sort` in 2.2.0, change the function name to `similarity_sort_slice` in 2.2.1.

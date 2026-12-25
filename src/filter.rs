@@ -89,10 +89,23 @@ pub fn matches_all(
     now: SystemTime,
     skip_custom: bool,
 ) -> Result<bool, crate::SearchError> {
-    let filters = &query.filters;
+    let mut filters = query.filters.as_slice();
     let size = query
         .max_bytes
         .filter(|_| entry.file_type().map_or(false, |t| t.is_file()));
+
+    // By default, a failed metadata read must still stop custom callbacks.
+    // With deferral, consume only leading predicates. The size cap and age
+    // limit always take precedence, regardless of builder call order.
+    if query.defer_metadata && !skip_custom && size.is_none() && query.recent.is_none() {
+        while let Some((FilterType::Custom(f), rest)) = filters.split_first() {
+            if !f.apply(entry)? {
+                return Ok(false);
+            }
+            filters = rest;
+        }
+    }
+
     let needs_meta = size.is_some()
         || query.recent.is_some()
         || filters.iter().any(|f| !matches!(f, FilterType::Custom(_)));
@@ -160,7 +173,11 @@ impl From<FileSize> for u64 {
     }
 }
 
-/// import this trait to filter files
+/// Add size, date and custom filters in evaluation order.
+///
+/// Filters stop at the first rejection. By default, any required metadata is
+/// read before evaluating them. See [`SearchBuilder::defer_metadata`] to let
+/// leading custom predicates reject entries before that read.
 pub trait FilterExt {
     /// files created before `t`: [`SystemTime`]
     fn created_before(self, t: SystemTime) -> Self;
@@ -232,5 +249,54 @@ impl FilterExt for SearchBuilder {
     }
     fn custom_filter(self, f: FilterFn) -> Self {
         self.filter(FilterType::custom(f))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Search, SearchError};
+    use std::sync::Mutex;
+
+    #[test]
+    fn only_deferred_predicates_can_reject_an_unreadable_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("gone");
+        fs::write(&file, "hello").unwrap();
+        let entry = Search::in_dir(&file)
+            .walk()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        fs::remove_file(&file).unwrap();
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let first = calls.clone();
+        let second = calls.clone();
+        let query = Search::in_dir(&file)
+            .custom_filter(move |_| {
+                first.lock().unwrap().push("accept");
+                true
+            })
+            .custom_filter(move |_| {
+                second.lock().unwrap().push("reject");
+                false
+            })
+            .file_size_equal(FileSize::Byte(5));
+        let check = |q: &SearchBuilder| matches_all(&entry, q, SystemTime::now(), false);
+        assert!(matches!(check(&query), Err(SearchError::Metadata { path, .. }) if path == file));
+        let deferred = query.defer_metadata(true);
+        assert!(matches!(
+            check(&deferred.clone().max_file_size(10_u64)),
+            Err(SearchError::Metadata { .. })
+        ));
+        assert!(matches!(
+            check(&deferred.clone().modified_within(Duration::ZERO)),
+            Err(SearchError::Metadata { .. })
+        ));
+        assert!(calls.lock().unwrap().is_empty());
+        assert!(!check(&deferred).unwrap());
+        assert_eq!(*calls.lock().unwrap(), ["accept", "reject"]);
     }
 }
