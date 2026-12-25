@@ -1,4 +1,4 @@
-use crate::{CancellationToken, SearchBuilder, SearchError};
+use crate::{search::Visit, CancellationToken, SearchBuilder, SearchError};
 use nucleo_matcher::{
     pattern::{Atom, AtomKind, CaseMatching, Normalization},
     Config, Matcher, Utf32Str,
@@ -61,13 +61,17 @@ impl Candidate {
 }
 
 /// An in-memory set of paths for repeated fuzzy queries. Requires the `fuzzy`
-/// feature. Filesystem changes become visible only after [`Self::refresh`].
+/// feature. Filesystem changes become visible only after [`Self::refresh`] or
+/// [`Self::refresh_changed`].
 ///
 /// For overlapping roots, the first containing root determines both the
 /// searchable relative text and the spelling of the returned path.
 pub struct Snapshot {
     query: SearchBuilder,
     rows: Vec<Candidate>,
+    /// Built by the first [`Self::refresh_changed`].
+    #[cfg(unix)]
+    index: Option<std::sync::Arc<crate::index::Index>>,
 }
 
 impl SearchBuilder {
@@ -91,7 +95,21 @@ impl SearchBuilder {
                 "remove limit before building a snapshot and pass k to top_k",
             ));
         }
-        let walk = crate::Walk::with_token(self, self.threads.unwrap_or(1), false, token.clone())?;
+        Ok(Snapshot {
+            query: self.clone(),
+            rows: self.scan(token, None)?,
+            #[cfg(unix)]
+            index: None,
+        })
+    }
+
+    fn scan(
+        &self,
+        token: &CancellationToken,
+        visit: Option<Visit>,
+    ) -> Result<Vec<Candidate>, SearchError> {
+        let threads = self.threads.unwrap_or(1);
+        let walk = crate::Walk::with_token(self, threads, false, token.clone(), visit)?;
         let roots = std::iter::once(&self.root)
             .chain(&self.extra)
             .map(|root| {
@@ -112,10 +130,7 @@ impl SearchBuilder {
         if token.is_cancelled() {
             return Err(SearchError::Cancelled);
         }
-        Ok(Snapshot {
-            query: self.clone(),
-            rows,
-        })
+        Ok(rows)
     }
 }
 
@@ -146,6 +161,72 @@ impl Snapshot {
     pub fn refresh_cancellable(&mut self, token: &CancellationToken) -> Result<(), SearchError> {
         *self = self.query.snapshot_cancellable(token)?;
         Ok(())
+    }
+
+    /// Refresh by reading only the directories whose dates changed. Gives the
+    /// same paths in the same order as [`Self::refresh`], on the terms below.
+    ///
+    /// The first call reads the whole tree and records the identity and dates of
+    /// each directory and ignore file, so it costs more than [`Self::refresh`].
+    /// Later calls check those records and read the directories that differ,
+    /// along with their parents. Calling [`Self::refresh`] discards the records.
+    ///
+    /// **This trusts the filesystem to change a directory's `ctime` or `mtime`
+    /// whenever a name in it changes.** Local Linux and macOS filesystems do. It
+    /// misses changes, without an error, in these cases:
+    ///
+    /// - The filesystem doesn't keep those dates. Some FUSE, network and virtual
+    ///   filesystems don't.
+    /// - A network client answers from cached dates. The change shows up once the
+    ///   cache expires, often within a minute.
+    /// - Two changes get the same date, one before and one after a read. To avoid
+    ///   this, a changed directory is read again until its dates have held for two
+    ///   seconds. The first call has no earlier dates to compare. It accepts those
+    ///   over an hour old, so it relies on a file server's clock being less than an
+    ///   hour behind. Setting a clock back can also repeat a date.
+    /// - Access rules outside the tree change, such as the user's groups.
+    ///
+    /// Call [`Self::refresh`] where that matters, or now and then as a safeguard.
+    ///
+    /// The whole tree is read again when:
+    ///
+    /// - an ignore file or repository appears, changes or goes away, in the tree or
+    ///   above it, or the global Git ignore rules or the working directory change
+    /// - the root is replaced by another directory
+    /// - any check or read fails
+    /// - the query has several roots, a file root, followed links, or a size, date
+    ///   or custom filter
+    /// - the platform is not Unix
+    ///
+    /// # Errors
+    /// As for [`Self::refresh`]. The old snapshot survives a failure.
+    pub fn refresh_changed(&mut self) -> Result<(), SearchError> {
+        self.refresh_changed_cancellable(&CancellationToken::default())
+    }
+
+    /// As [`Self::refresh_changed`], using a fresh cancellation token.
+    ///
+    /// # Errors
+    /// As for [`Self::refresh_cancellable`]. The old snapshot survives a failure.
+    pub fn refresh_changed_cancellable(
+        &mut self,
+        token: &CancellationToken,
+    ) -> Result<(), SearchError> {
+        if token.is_cancelled() {
+            return Err(SearchError::Cancelled);
+        }
+        #[cfg(unix)]
+        if crate::index::supports(&self.query) {
+            return crate::index::refresh(
+                &self.query,
+                token,
+                &mut self.index,
+                &mut self.rows,
+                |row| &row.path,
+                |visit| self.query.scan(token, Some(visit)),
+            );
+        }
+        self.refresh_cancellable(token)
     }
 
     /// Rank relative paths by fuzzy subsequence match. Matching ignores case.

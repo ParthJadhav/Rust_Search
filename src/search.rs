@@ -116,6 +116,8 @@ impl Default for SearchResults {
 }
 
 type Item = Result<DirEntry, SearchError>;
+/// Sees each child directory the rules allow. Returning false skips it.
+pub type Visit = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
 const CHECK: Duration = Duration::from_millis(20);
 const QUEUE: usize = 256;
 
@@ -242,7 +244,7 @@ impl Walk {
         threads: usize,
         legacy: bool,
     ) -> Result<Self, SearchError> {
-        Self::with_token(q, threads, legacy, CancellationToken::default())
+        Self::with_token(q, threads, legacy, CancellationToken::default(), None)
     }
 
     pub(crate) fn with_token(
@@ -250,6 +252,7 @@ impl Walk {
         threads: usize,
         legacy: bool,
         caller: CancellationToken,
+        visit: Option<Visit>,
     ) -> Result<Self, SearchError> {
         if caller.is_cancelled() {
             return Err(SearchError::Cancelled);
@@ -293,7 +296,11 @@ impl Walk {
             None
         } else {
             let mut builder = walker(q);
-            if prune.is_some() || !q.excludes.is_empty() || !q.excluded_dirs.is_empty() {
+            if prune.is_some()
+                || visit.is_some()
+                || !q.excludes.is_empty()
+                || !q.excluded_dirs.is_empty()
+            {
                 let exclusions = Arc::clone(&matcher.exclusions);
                 let stop = stop.clone();
                 let now = matcher.now;
@@ -310,7 +317,7 @@ impl Walk {
                     }
                     prune.as_ref().map_or(true, |query| {
                         matches_all(entry, query, now, false).unwrap_or(false)
-                    })
+                    }) && visit.as_ref().map_or(true, |visit| visit(entry.path()))
                 });
             }
             if threads == 1 {

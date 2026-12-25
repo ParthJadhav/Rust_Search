@@ -1,0 +1,354 @@
+//! Records of directories and ignore files that let a snapshot read only what
+//! changed. A record is taken before the walker lists the directory, or it is
+//! too recent to trust, so a change made during a scan is seen by the next one.
+use crate::{search::Visit, CancellationToken, SearchBuilder, SearchError};
+use ignore::gitignore::Gitignore;
+use std::{
+    fs,
+    io::{self, BufRead},
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    thread,
+    time::{Duration, Instant, SystemTime},
+};
+
+/// The coarsest tick of a common filesystem clock. Dates that have held for this
+/// long can't be shared by a later change.
+const TICK: Duration = Duration::from_secs(2);
+/// How far a file server's clock may be behind when there is no earlier record.
+const SKEW: Duration = Duration::from_secs(60 * 60);
+
+/// Device, inode, `ctime` and `mtime`.
+type Stamp = (u64, u64, i64, i64, i64, i64);
+
+#[derive(Clone)]
+struct Entry {
+    path: PathBuf,
+    /// `None` for a missing or unreadable path.
+    stamp: Option<Stamp>,
+    /// When this stamp was first seen, until a later read finds it unchanged
+    /// after [`TICK`]. Uses the monotonic clock, so server clocks don't matter.
+    unsettled: Option<Instant>,
+}
+
+/// Everything a scan depended on. Both lists are sorted by path.
+#[derive(Clone, Default)]
+pub struct Index {
+    /// Working directory and global Git ignore rules.
+    global: String,
+    /// Ignore files and repository markers, in the tree and above it.
+    rules: Vec<Entry>,
+    dirs: Vec<Entry>,
+}
+
+/// Follows links for ignore files, as the walker does when it reads them.
+fn stamp(path: &Path, rule: bool) -> io::Result<Option<Stamp>> {
+    let meta = if rule {
+        path.metadata()
+    } else {
+        path.symlink_metadata()
+    };
+    match meta {
+        // Git updates its directory all the time. Only its existence matters.
+        Ok(m) if rule && m.is_dir() => Ok(Some((0, 0, 1, 0, 0, 0))),
+        Ok(m) => Ok(Some((
+            m.dev(),
+            m.ino(),
+            m.ctime(),
+            m.ctime_nsec(),
+            m.mtime(),
+            m.mtime_nsec(),
+        ))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn find<'a>(entries: &'a [Entry], path: &Path) -> Option<&'a Entry> {
+    let i = entries.binary_search_by(|e| e.path.as_path().cmp(path));
+    i.ok().map(|i| &entries[i])
+}
+
+impl Entry {
+    fn new(path: PathBuf, rule: bool, old: Option<&Index>) -> Self {
+        let result = stamp(&path, rule);
+        let now = Instant::now();
+        // Zero means that the filesystem doesn't keep `ctime`.
+        let usable = matches!(&result, Ok(s) if s.map_or(true, |s| s.2 != 0));
+        let stamp = result.ok().flatten();
+        let unsettled = match old {
+            _ if !usable => Some(now),
+            Some(old) => find(if rule { &old.rules } else { &old.dirs }, &path)
+                .filter(|e| e.stamp == stamp)
+                .map_or(Some(now), |e| {
+                    e.unsettled.filter(|t| now.duration_since(*t) < TICK)
+                }),
+            None => {
+                let clock = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+                let trusted = clock.unwrap_or_default().saturating_sub(SKEW).as_secs();
+                let recent = |s: Stamp| s.2 > i64::try_from(trusted).unwrap_or(0);
+                stamp.map_or(false, recent).then_some(now)
+            }
+        };
+        Self {
+            path,
+            stamp,
+            unsettled,
+        }
+    }
+}
+
+fn first_line(path: &Path) -> Option<String> {
+    if !path.is_file() {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    io::BufReader::new(file).lines().next()?.ok()
+}
+
+/// Record the files in `dir` that can change what the walker ignores.
+fn rules(dir: &Path, old: Option<&Index>, out: &mut Vec<Entry>) {
+    let mut add = |path| out.push(Entry::new(path, true, old));
+    for name in [".gitignore", ".ignore", ".jj", ".git"] {
+        let path = dir.join(name);
+        // Keep dangling links and unreadable files, whose target may appear.
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            _ => add(path.clone()),
+        }
+        if name != ".git" {
+            continue;
+        }
+        // In a linked worktree or submodule, `.git` is a file with the location.
+        let link = first_line(&path)
+            .and_then(|line| line.strip_prefix("gitdir: ").map(|s| s.to_owned().into()));
+        let Some(git): Option<PathBuf> = link else {
+            add(path.join("info/exclude"));
+            continue;
+        };
+        let common = git.join("commondir");
+        // Match ignore's resolution of the first line of commondir.
+        let shared = first_line(&common).map_or_else(
+            || git.clone(),
+            |line| {
+                if line.starts_with('.') {
+                    git.join(line)
+                } else {
+                    PathBuf::from(line)
+                }
+            },
+        );
+        add(common);
+        add(shared.join("info/exclude"));
+    }
+}
+
+/// Directory dates can't answer size, date and custom filters. Links lead to
+/// directories that this doesn't record.
+pub fn supports(q: &SearchBuilder) -> bool {
+    q.extra.is_empty()
+        && !q.follow
+        && q.filters.is_empty()
+        && q.max_bytes.is_none()
+        && q.recent.is_none()
+        && q.root.is_dir()
+}
+
+impl Index {
+    /// Start with what lies outside the root.
+    fn outside(q: &SearchBuilder, old: Option<&Self>) -> Self {
+        let mut index = Self::default();
+        if q.standard || q.git_ignore {
+            // The walker doesn't say which files it read. Its rules do.
+            let cwd = std::env::current_dir();
+            index.global = format!("{cwd:?} {:?}", Gitignore::global());
+            if let Ok(root) = q.root.canonicalize() {
+                for dir in root.ancestors().skip(1) {
+                    rules(dir, old, &mut index.rules);
+                }
+            }
+        }
+        index
+    }
+
+    /// True if `found` has a rule that wasn't there before.
+    fn lacks(&self, found: &Self) -> bool {
+        let new = |e: &Entry| find(&self.rules, &e.path).is_none();
+        found.global != self.global || found.rules.iter().any(new)
+    }
+
+    /// The topmost directories with nothing changed in or below them, or `None`
+    /// if the whole tree has to be read.
+    fn unchanged(&self, q: &SearchBuilder, token: &CancellationToken) -> Option<Vec<PathBuf>> {
+        let root = self.dirs.first()?;
+        let id = |s: Option<Stamp>| s.map(|s| (s.0, s.1));
+        if id(stamp(&root.path, false).ok()?) != id(root.stamp)
+            || compare(&self.rules, true, q, token)?.contains(&false)
+        {
+            return None;
+        }
+        let same = compare(&self.dirs, false, q, token)?;
+        let mut keep: Vec<PathBuf> = vec![];
+        let mut changed = (0..same.len()).filter(|&i| !same[i]).peekable();
+        for (i, dir) in self.dirs.iter().enumerate() {
+            while changed.next_if(|&c| c < i).is_some() {}
+            // A directory sorts right before everything below it, so looking at
+            // the next change is enough.
+            let next = changed.peek().map(|&c| &self.dirs[c].path);
+            if !next.map_or(false, |path| path.starts_with(&dir.path))
+                && !keep.last().map_or(false, |k| dir.path.starts_with(k))
+            {
+                keep.push(dir.path.clone());
+            }
+        }
+        Some(keep)
+    }
+}
+
+/// Which entries still have the recorded stamp. `None` on cancellation or if one
+/// can't be read.
+fn compare(
+    entries: &[Entry],
+    rule: bool,
+    q: &SearchBuilder,
+    token: &CancellationToken,
+) -> Option<Vec<bool>> {
+    let same = |e: &Entry| {
+        (!token.is_cancelled()).then_some(())?;
+        Some(e.unsettled.is_none() && stamp(&e.path, rule).ok()? == e.stamp)
+    };
+    let run = |part: &[Entry]| part.iter().map(same).collect::<Option<Vec<_>>>();
+    // Match the walker, which uses at most 12 threads unless told otherwise.
+    let threads = match q.threads.unwrap_or(1) {
+        0 => thread::available_parallelism().map_or(1, |n| n.get().min(12)),
+        n => n,
+    };
+    let mut parts = entries.chunks(entries.len() / threads + 1);
+    let first = parts.next().unwrap_or_default();
+    thread::scope(|scope| {
+        let workers = parts
+            .map(|part| thread::Builder::new().spawn_scoped(scope, || run(part)))
+            .collect::<Result<Vec<_>, _>>();
+        let mut all = run(first)?;
+        for worker in workers.ok()? {
+            all.extend(worker.join().ok()??);
+        }
+        Some(all)
+    })
+}
+
+/// Records what one scan reads, and skips the directories in `keep`.
+struct Recorder {
+    rules: bool,
+    old: Option<Arc<Index>>,
+    keep: Vec<PathBuf>,
+    found: Mutex<(Index, Vec<PathBuf>)>,
+}
+
+impl Recorder {
+    fn visit(&self, path: &Path) -> bool {
+        let kept = self.keep.binary_search_by(|k| k.as_path().cmp(path));
+        if kept.is_ok() {
+            self.found.lock().unwrap().1.push(path.to_owned());
+            return false;
+        }
+        let old = self.old.as_deref();
+        let dir = Entry::new(path.to_owned(), false, old);
+        let mut files = vec![];
+        if self.rules {
+            rules(path, old, &mut files);
+        }
+        let mut found = self.found.lock().unwrap();
+        found.0.dirs.push(dir);
+        found.0.rules.append(&mut files);
+        drop(found);
+        true
+    }
+}
+
+/// Run a scan. Returns its rows and records, and the kept directories it reached.
+fn record<T>(
+    q: &SearchBuilder,
+    old: Option<&Arc<Index>>,
+    keep: Vec<PathBuf>,
+    outside: Index,
+    scan: impl Fn(Visit) -> Result<Vec<T>, SearchError>,
+) -> Result<(Vec<T>, Index, Vec<PathBuf>), SearchError> {
+    let recorder = Arc::new(Recorder {
+        rules: q.standard || q.git_ignore,
+        old: old.cloned(),
+        keep,
+        found: Mutex::new((outside, vec![])),
+    });
+    // The dot makes a linked root stand for its directory. It compares equal.
+    recorder.visit(&q.root.join("."));
+    let visitor = Arc::clone(&recorder);
+    let rows = scan(Arc::new(move |path| visitor.visit(path)))?;
+    let (mut index, mut kept) = std::mem::take(&mut *recorder.found.lock().unwrap());
+    index.rules.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    index.dirs.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    kept.sort_unstable();
+    Ok((rows, index, kept))
+}
+
+/// Put the old items below `kept` among the new ones. All are sorted by path.
+fn merge<T>(old: Vec<T>, new: Vec<T>, kept: &[PathBuf], path: fn(&T) -> &Path) -> Vec<T> {
+    let mut all = vec![];
+    let (mut old, mut new) = (old.into_iter(), new.into_iter());
+    for dir in kept {
+        let before = new.as_slice().partition_point(|item| path(item) < dir);
+        all.extend(new.by_ref().take(before));
+        let stale = old.as_slice().partition_point(|item| path(item) < dir);
+        old.by_ref().take(stale).for_each(drop);
+        let below = |item: &T| path(item).starts_with(dir);
+        let below = old.as_slice().partition_point(below);
+        all.extend(old.by_ref().take(below));
+    }
+    all.extend(new);
+    all
+}
+
+/// Bring `rows` up to date. `scan` runs the query with a directory visitor.
+pub fn refresh<T>(
+    q: &SearchBuilder,
+    token: &CancellationToken,
+    index: &mut Option<Arc<Index>>,
+    rows: &mut Vec<T>,
+    path: fn(&T) -> &Path,
+    scan: impl Fn(Visit) -> Result<Vec<T>, SearchError>,
+) -> Result<(), SearchError> {
+    let old = index.clone();
+    let outside = Index::outside(q, old.as_deref());
+    let known = old.as_ref().filter(|old| !old.lacks(&outside));
+    if let Some((old, keep)) = known.and_then(|old| Some((old, old.unchanged(q, token)?))) {
+        if token.is_cancelled() {
+            return Err(SearchError::Cancelled);
+        }
+        if keep.first() == Some(&q.root) {
+            return Ok(());
+        }
+        // After an error, read everything to report what a full scan would.
+        let outside = Index {
+            global: old.global.clone(),
+            ..Index::default()
+        };
+        match record(q, Some(old), keep, outside, &scan) {
+            // A new ignore file can also affect the directories that were kept.
+            Ok((new, found, kept)) if !old.lacks(&found) => {
+                *rows = merge(std::mem::take(rows), new, &kept, path);
+                *index = Some(Arc::new(Index {
+                    global: found.global,
+                    rules: old.rules.clone(),
+                    dirs: merge(old.dirs.clone(), found.dirs, &kept, |e| &e.path),
+                }));
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+    let (new, found, _) = record(q, old.as_ref(), vec![], outside, scan)?;
+    *rows = new;
+    *index = Some(Arc::new(found));
+    Ok(())
+}

@@ -73,7 +73,9 @@ files.refresh()?; // explicit rescan after filesystem changes
 # Ok::<(), rust_search::SearchError>(())
 ```
 
-Use `limit(5)` for **any five** paths. Use `top_k(query, 5)` for the **best five**. Snapshots reject a traversal limit. Ranking uses [Nucleo](https://docs.rs/nucleo-matcher/) on relative paths with a preference for exact filenames and stems. When roots overlap, the first containing root sets the searchable text and the spelling of the returned path, even if another worker finds the file first. A failed refresh leaves the previous snapshot intact. There is no file watcher or persistent cache. For background work, pass a fresh `CancellationToken` to `snapshot_cancellable`, `refresh_cancellable` or `top_k_cancellable` and cancel it from the UI.
+Use `limit(5)` for **any five** paths. Use `top_k(query, 5)` for the **best five**. Snapshots reject a traversal limit. Ranking uses [Nucleo](https://docs.rs/nucleo-matcher/) on relative paths with a preference for exact filenames and stems. When roots overlap, the first containing root sets the searchable text and the spelling of the returned path, even if another worker finds the file first. A failed refresh leaves the previous snapshot intact. There is no file watcher or persistent cache. For background work, pass a fresh `CancellationToken` to `snapshot_cancellable`, `refresh_cancellable`, `refresh_changed_cancellable` or `top_k_cancellable` and cancel it from the UI.
+
+To refresh a large tree often, call `refresh_changed()` instead of `refresh()`. After a slower first call it reads only the directories whose dates changed. On a filesystem that doesn't keep directory dates, as with some network and FUSE mounts, it can miss changes without an error. Its documentation lists those cases. When unsure, use `refresh()`, which always reads the whole tree.
 
 ## Why is a file missing?
 
