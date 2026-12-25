@@ -924,7 +924,11 @@ fn filters_check_the_target_of_a_linked_file_root() {
 // `threads(0)` keeps the automatic worker count, so it is the reference for
 // searches that leave `threads` unset. Those are lazy on musl.
 fn assert_same_as_automatic_threads(name: &str, query: &SearchBuilder) -> Vec<String> {
-    let reference = if cfg!(target_env = "musl") { 1 } else { 0 };
+    let reference = if cfg!(all(target_os = "linux", target_env = "musl")) {
+        1
+    } else {
+        0
+    };
     let run = |q: SearchBuilder| {
         let mut items: Vec<_> = q
             .build_results()
@@ -992,9 +996,51 @@ fn file_roots_give_the_same_results_with_default_threads() {
     let partly = same("file and missing", &one.also_in(at("missing")));
     assert_eq!(partly, [show("a.rs"), missing[0].clone()]);
 
+    let mut limited = Search::in_dir(at("missing"))
+        .also_in(at("a.rs"))
+        .also_in(at("b.txt"))
+        .limit(1)
+        .build_results();
+    assert!(matches!(limited.next(), Some(Err(SearchError::Walk(_)))));
+    assert!(limited.next().unwrap().is_ok());
+    assert!(limited.next().is_none());
+
     let untyped = SearchBuilder::default().location(at("a.rs"));
     assert_eq!(same("untyped", &untyped), [show("a.rs")]);
     assert_eq!(untyped.build().collect::<Vec<_>>(), [show("a.rs")]);
+}
+
+#[test]
+fn file_roots_finish_after_all_callbacks_even_when_results_are_deduplicated() {
+    let d = tree(&["keep", "skip"]);
+    let keep = d.path().join("keep");
+    let skip = d.path().join("skip");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&calls);
+    // More matches than fit in the result queue. Each root is visited, even
+    // when its result is filtered out or duplicates an earlier result.
+    let q = Search::in_dir(&keep)
+        .more_locations(vec![keep.clone(); 300])
+        .also_in(&skip)
+        .custom_filter(move |entry| {
+            count.fetch_add(1, Ordering::Relaxed);
+            entry.path() != skip
+        });
+    assert_eq!(q.clone().limit(0).build_paths().count(), 0);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    assert_eq!(q.build_paths().collect::<Vec<_>>(), [keep]);
+    assert_eq!(calls.load(Ordering::Relaxed), 302);
+}
+
+#[test]
+fn child_files_do_not_finish_a_mixed_root_search() {
+    let d = tree(&["root", "dir/a", "dir/b", "dir/c", "dir/sub/last"]);
+    let q = Search::in_dir(d.path().join("root")).also_in(d.path().join("dir"));
+    assert_eq!(assert_same_as_automatic_threads("mixed", &q).len(), 5);
+    let q = q.also_in(d.path().join("missing"));
+    let items = assert_same_as_automatic_threads("missing and mixed", &q);
+    assert_eq!(items.len(), 6);
+    assert_eq!(items.iter().filter(|s| s.starts_with("error: ")).count(), 1);
 }
 
 #[cfg(unix)]

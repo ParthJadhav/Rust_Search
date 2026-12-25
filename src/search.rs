@@ -9,10 +9,10 @@ use std::{
     collections::HashSet,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 /// A cloneable, one-way cancellation handle. Create a fresh handle for each query.
@@ -118,9 +118,6 @@ impl Default for SearchResults {
 type Item = Result<DirEntry, SearchError>;
 const CHECK: Duration = Duration::from_millis(20);
 const QUEUE: usize = 256;
-/// Spend no longer than this looking for file roots. It is how long an idle
-/// worker sleeps, so a longer check would cost more than it saves.
-const ROOT_CHECK: Duration = Duration::from_millis(1);
 
 pub fn walker(q: &SearchBuilder) -> WalkBuilder {
     let mut walker = WalkBuilder::new(&q.root);
@@ -169,13 +166,11 @@ impl Serial {
     }
 }
 
-/// If every one of `file_roots` is a file, the walk uses a single worker.
-/// `None` keeps the configured worker count.
 fn parallel(
-    mut walker: WalkBuilder,
+    walker: WalkBuilder,
     matcher: Matcher,
     stop: Stop,
-    file_roots: Option<Vec<PathBuf>>,
+    root_count: Option<usize>,
 ) -> Result<Receiver<Item>, SearchError> {
     let (tx, rx) = flume::bounded(QUEUE);
     std::thread::Builder::new()
@@ -196,17 +191,11 @@ fn parallel(
                     Err(SendTimeoutError::Timeout(value)) => item = value,
                 }
             };
-            // Check on this thread, since a stalled filesystem must not block the
-            // caller. Like the walker, `is_file` follows a root that is a link.
-            if let Some(roots) = file_roots {
-                let start = Instant::now();
-                if roots
-                    .iter()
-                    .all(|root| start.elapsed() < ROOT_CHECK && root.is_file())
-                {
-                    walker.threads(1);
-                }
-            }
+            // Count only completed, regular file roots. A directory, a missing
+            // root or a special file keeps the count above zero, so mixed walks
+            // always finish normally. Use the walker's type to avoid a second
+            // metadata lookup (and a race if the root changes).
+            let remaining = root_count.map(AtomicUsize::new);
             let run = || {
                 walker.build_parallel().run(|| {
                     Box::new(|result| {
@@ -223,11 +212,23 @@ fn parallel(
                                 return WalkState::Quit;
                             }
                         }
-                        match matcher.matches(&entry) {
+                        let file_root = entry.depth() == 0
+                            && entry.file_type().map_or(false, |kind| kind.is_file());
+                        let state = match matcher.matches(&entry) {
                             Ok(true) => send(Ok(entry)),
                             Ok(false) => WalkState::Continue,
                             Err(error) => send(Err(error)),
+                        };
+                        // Signal idle workers only after the last callback and
+                        // send. The channel, not this counter, carries results.
+                        if file_root
+                            && remaining
+                                .as_ref()
+                                .map_or(false, |left| left.fetch_sub(1, Ordering::Relaxed) == 1)
+                        {
+                            return WalkState::Quit;
                         }
+                        state
                     })
                 });
             };
@@ -338,18 +339,12 @@ impl Walk {
                 })))
             } else {
                 builder.threads(threads);
-                // Files give extra workers nothing to share, yet each sleeps
-                // before it notices. Custom predicates can be slow, so several
-                // roots still run them side by side.
-                let one_may_do =
-                    q.threads.is_none() && (q.extra.is_empty() || !q.filters.iter().any(is_custom));
-                let file_roots =
-                    one_may_do.then(|| std::iter::once(&q.root).chain(&q.extra).cloned().collect());
+                let root_count = q.threads.is_none().then_some(1 + q.extra.len());
                 Some(Source::Parallel(parallel(
                     builder,
                     matcher,
                     stop.clone(),
-                    file_roots,
+                    root_count,
                 )?))
             }
         };
