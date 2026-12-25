@@ -214,6 +214,77 @@ fn exact_names_exclude_the_whole_multi_part_extension() {
 }
 
 #[test]
+fn overlapping_and_literal_multi_part_extensions() {
+    let d = tree(&["a.b.c", "a..b", "x.b.c.b.c", "n.(1).c+", "n.1.cc", ".b.c"]);
+    let root = d.path();
+    let q = Search::in_dir(root).hidden();
+    for folded in [false, true] {
+        let find = |name: Option<&str>, extensions: &[&str]| {
+            let mut q = q.clone().extensions(extensions.iter().copied());
+            if let Some(name) = name {
+                q = q.name_exact(name);
+            }
+            paths(&if folded { q.ignore_case() } else { q }, root)
+        };
+        // Overlapping endings each leave a stem. Duplicates change nothing.
+        for name in ["a", "a.b"] {
+            assert_eq!(find(Some(name), &["c", "b.c", "b.c"]), ["a.b.c"]);
+        }
+        for name in ["x", "x.b.c"] {
+            assert_eq!(find(Some(name), &["b.c", "b.c.b.c"]), ["x.b.c.b.c"]);
+        }
+        // An ending never consumes the whole name.
+        assert_eq!(find(None, &["b.c"]), ["a.b.c", "x.b.c.b.c"]);
+        assert!(find(None, &["a.b.c"]).is_empty());
+        // Empty parts and regex syntax are literal.
+        assert_eq!(find(Some("a"), &["..b"]), ["a..b"]);
+        assert_eq!(find(None, &["(1).c+"]), ["n.(1).c+"]);
+        assert!(find(None, &["..c"]).is_empty());
+    }
+}
+
+#[test]
+fn multi_part_extensions_fold_unicode_case() {
+    // Kelvin sign and long s fold to ASCII. Sharp s and dotted I do not.
+    let d = tree(&["a.tar.\u{212a}", "b.\u{17f}.x", "c.\u{df}.x", "d.\u{130}.x"]);
+    let root = d.path();
+    let q = Search::in_dir(root);
+    let endings = ["tar.k", "S.X", "ss.x", "i.x"];
+    assert!(paths(&q.clone().extensions(endings), root).is_empty());
+    let folded = q.ignore_case();
+    assert_eq!(
+        paths(&folded.clone().extensions(endings), root),
+        ["a.tar.\u{212a}", "b.\u{17f}.x"]
+    );
+    assert_eq!(
+        paths(&folded.name_exact("C").extensions(["\u{1e9e}.X"]), root),
+        ["c.\u{df}.x"]
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn multi_part_extensions_match_unusual_names() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let d = tree(&["n\nl.d.ts", "a.b."]);
+    let root = d.path();
+    let bytes = OsStr::from_bytes(b"\xff.d.ts");
+    fs::write(root.join(bytes), "").unwrap();
+    let q = Search::in_dir(root);
+    assert_eq!(
+        paths(&q.clone().extensions(["d.ts"]), root),
+        ["n\nl.d.ts", "\u{fffd}.d.ts"]
+    );
+    // Names that are not UTF-8 compare as their lossy text.
+    let exact = |s: &str| q.clone().name_exact(s);
+    assert_eq!(
+        paths(&exact("\u{fffd}").extensions(["d.ts"]), root),
+        ["\u{fffd}.d.ts"]
+    );
+    assert_eq!(paths(&exact("a").extensions(["b."]), root), ["a.b."]);
+}
+
+#[test]
 fn glob_relative_to_each_root_and_overlapping_paths() {
     let d = tree(&[
         "source/one.rs",

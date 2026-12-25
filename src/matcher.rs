@@ -57,8 +57,8 @@ pub struct Matcher {
     query: SearchBuilder,
     name: Option<Regex>,
     extension: Option<Regex>,
-    /// One per multi-part extension such as `tar.gz`, capturing the stem.
-    endings: Vec<Regex>,
+    /// Whether any extension has several parts, such as `tar.gz`.
+    multi_part: bool,
     includes: GlobSet,
     pub(crate) exclusions: Arc<Exclusions>,
     pub(crate) now: SystemTime,
@@ -91,20 +91,11 @@ impl Matcher {
         } else {
             None
         };
-        let endings = q
-            .extensions
-            .iter()
-            .filter(|s| s.contains('.'))
-            .map(|s| {
-                let pattern = format!(r"(?s)(.+)\.{}", regex::escape(s));
-                expression(&pattern, q.insensitive, true, false)
-            })
-            .collect::<Result<_, _>>()?;
         Ok(Self {
             query: q.clone(),
             name,
             extension,
-            endings,
+            multi_part: q.extensions.iter().any(|s| s.contains('.')),
             includes: globs(&q.includes, q.insensitive)?,
             exclusions: Arc::new(Exclusions::new(q)?),
             now: SystemTime::now(),
@@ -153,12 +144,24 @@ impl Matcher {
             )
         });
         let file_name = path.file_name().map(OsStr::to_string_lossy);
-        let stems: Vec<&str> = self
-            .endings
-            .iter()
-            .filter_map(|re| re.captures(file_name.as_deref()?)?.get(1))
-            .map(|stem| stem.as_str())
-            .collect();
+        // A multi-part extension starts after any dot but the last, which
+        // `single` covers. The stem before that dot must not be empty.
+        let stems: Vec<&str> = match file_name.as_deref() {
+            Some(name) if self.multi_part => name
+                .rmatch_indices('.')
+                .skip(1)
+                .filter(|&(dot, _)| {
+                    let ending = &name[dot + 1..];
+                    dot > 0
+                        && self.extension.as_ref().map_or_else(
+                            || q.extensions.iter().any(|e| e == ending),
+                            |re| re.is_match(ending),
+                        )
+                })
+                .map(|(dot, _)| &name[..dot])
+                .collect(),
+            _ => vec![],
+        };
         if ext && !single && stems.is_empty() {
             return Ok(false);
         }
