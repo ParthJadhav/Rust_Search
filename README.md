@@ -41,9 +41,10 @@ for entry in routes.walk()? {
 | A full name or a stem with explicit extensions | `.name_exact("Cargo.toml")` or `.name_exact("route").extensions(["ts"])` |
 | A multi-part ending | `.extensions(["tar.gz", "d.ts"])` |
 | A filename regex | `.name_regex(r"^report-[0-9]+\.csv$")` |
-| A pattern relative to each root | `.glob("src/**/*.rs").exclude_glob("**/generated/**")` |
+| A pattern relative to each root | `.glob("src/**/*.rs").exclude_glob("**/generated")` |
 | Recent files under a size cap | `.modified_within(Duration::from_secs(3600)).max_file_size(1_048_576_u64)` |
 | Another root | `.also_in("../shared")` |
+| Only entries directly inside the root | `.depth(1)` |
 | A directory, including a macOS app bundle | `.directories().extensions(["app"])` |
 | A custom result predicate | `.custom_filter(\|entry\| entry.depth() > 1)` |
 
@@ -88,7 +89,7 @@ println!("{:?}", query.explain("src/lib.rs")?);
 ```
 
 - `.hidden()` includes hidden entries. Ignore rules still apply.
-- `.git_ignore(false)` disables local `.gitignore` rules. Global Git rules, repository excludes and `.ignore` can still hide paths.
+- `.git_ignore(false)` disables local `.gitignore` rules. Global Git rules, repository excludes and `.ignore` can still hide paths. `.gitignore` rules need a Git repository at or above the root. In an exported or unpacked copy, list the folders to skip with `.exclude_dirs([...])`.
 - `.standard_filters(false)` switches off the standard hidden and ignore filters, including parent rules. It can expose sensitive paths such as `.env` and `.git`.
 - `.exclude_dir("vendor")` prunes a child directory by name. `.custom_filter(...)` only decides whether to return an entry.
 - `explain` diagnoses an existing relative path under the first root, independently of result limits. It can run your custom predicates.
