@@ -1,5 +1,10 @@
 use crate::{matcher::Matcher, search::walker, SearchBuilder, SearchError};
-use std::path::{Component, Path, PathBuf};
+use ignore::{DirEntry, WalkState};
+use std::{
+    panic::{catch_unwind, AssertUnwindSafe},
+    path::{Component, Path, PathBuf},
+    sync::Mutex,
+};
 
 /// Why a particular path is or is not eligible for a search.
 #[derive(Debug, PartialEq, Eq)]
@@ -50,11 +55,7 @@ impl SearchBuilder {
         // Walk only the path being diagnosed. This keeps the ignore rules
         // identical to search, including on older versions of the walker.
         let target = q.root.join(relative);
-        let check = target.clone();
-        let mut entries = walker(&q)
-            .max_depth(Some(depth))
-            .filter_entry(move |entry| check.starts_with(entry.path()))
-            .build();
+        let mut entries = on_path(&q, &target, depth, Some(&matcher));
         // The root itself is never an ignored component.
         if let Some(root) = entries.next() {
             let root = root?;
@@ -85,7 +86,11 @@ impl SearchBuilder {
                 // A filesystem boundary, or a path spelled with different case
                 // from the one on disk, can prevent a visit even when all
                 // ignores are disabled.
-                if !reachable_without_ignores(&q, &path, part.components().count()) {
+                let all = on_path(&q, &path, part.components().count(), None);
+                // Skip errors: the first walk reports those on visible entries,
+                // and the rest belong to unrelated hidden or ignored ones, such
+                // as broken symlinks.
+                if !all.flatten().any(|entry| entry.path() == path) {
                     return Ok(Explanation::Unvisited);
                 }
                 return Ok(Explanation::Ignored(part));
@@ -108,14 +113,76 @@ impl SearchBuilder {
     }
 }
 
-fn reachable_without_ignores(query: &SearchBuilder, path: &Path, depth: usize) -> bool {
-    let check = path.to_owned();
+/// The serial walker opens sibling directories before checking the filter.
+/// The parallel walker filters first. With only one accepted path, each parent
+/// is visited before its child, and a single worker never waits for other work.
+fn on_path(
+    query: &SearchBuilder,
+    path: &Path,
+    depth: usize,
+    matcher: Option<&Matcher>,
+) -> Box<dyn Iterator<Item = Result<DirEntry, ignore::Error>>> {
     let mut builder = walker(query);
-    builder
-        .standard_filters(false)
-        .max_depth(Some(depth))
-        .filter_entry(move |entry| check.starts_with(entry.path()));
-    // Skip errors: the first walk reports those on visible entries, and the rest
-    // belong to unrelated hidden or ignored ones, such as broken symlinks.
-    builder.build().flatten().any(|entry| entry.path() == path)
+    if matcher.is_none() {
+        builder.standard_filters(false);
+    }
+    let check = path.to_owned();
+    let exclusions = matcher
+        .filter(|_| !query.excluded_dirs.is_empty() || !query.excludes.is_empty())
+        .map(|m| m.exclusions.clone());
+    builder.max_depth(Some(depth)).filter_entry(move |entry| {
+        // An eager walk must not open an excluded directory before the
+        // component loop above has a chance to return Excluded.
+        check.starts_with(entry.path())
+            && !exclusions.as_ref().map_or(false, |rules| {
+                entry.depth() > 0
+                    && rules.excludes(
+                        entry.path(),
+                        crate::matcher::relative(entry),
+                        entry.file_type().map_or(false, |t| t.is_dir()),
+                    )
+            })
+    });
+
+    // Stay lazy for direct children: a parallel walk lists the entire directory.
+    // Link loops and device boundaries can also produce errors in a different
+    // order depending on which siblings the walker inspects.
+    if depth == 1 || query.follow || query.same_fs {
+        return Box::new(builder.build());
+    }
+
+    let entries = Mutex::new(Vec::new());
+    // Starting the worker can panic. Keep user predicates on the caller's
+    // thread, outside this guard, where explain normally evaluates them.
+    let walked = catch_unwind(AssertUnwindSafe(|| {
+        builder.threads(1).build_parallel().run(|| {
+            Box::new(|entry| {
+                let failed = entry.as_ref().map_or(true, |e| e.error().is_some());
+                entries.lock().unwrap().push(entry);
+                if failed {
+                    WalkState::Quit
+                } else {
+                    WalkState::Continue
+                }
+            })
+        });
+    }));
+    let (Ok(()), Ok(found)) = (walked, entries.into_inner()) else {
+        return Box::new(builder.build());
+    };
+    if matches!(found.last(), Some(Ok(entry)) if entry.error().is_none()) {
+        return Box::new(found.into_iter());
+    }
+
+    // A sibling error may come after the target, and partial errors may
+    // attach to different entries. Replay serially for the original order.
+    // If the connection dropped after we visited the root, keep that visit
+    // so a new root error cannot mask the failing component's metadata error.
+    let mut serial = builder.build().peekable();
+    if matches!(found.first(), Some(Ok(root)) if root.error().is_none())
+        && matches!(serial.peek(), Some(Err(err)) if err.is_io())
+    {
+        return Box::new(found.into_iter());
+    }
+    Box::new(serial)
 }
