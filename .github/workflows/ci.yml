@@ -77,5 +77,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup target add x86_64-unknown-linux-musl
-      - run: cargo bench --bench bench_search --all-features --target x86_64-unknown-linux-gnu -- controlled
-      - run: cargo bench --bench bench_search --all-features --target x86_64-unknown-linux-musl -- controlled
+      - name: Build both targets together and benchmark them in sequence
+        run: >-
+          cargo bench --bench bench_search --all-features --no-fail-fast
+          --target x86_64-unknown-linux-gnu
+          --target x86_64-unknown-linux-musl
+          -- controlled
