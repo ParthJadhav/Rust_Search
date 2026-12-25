@@ -337,6 +337,102 @@ fn explain_ignored_path_beside_hidden_broken_symlinks() {
 }
 
 #[test]
+fn explain_nested_rules_and_predicates() {
+    let d = tree(&["w/pkg/src/x.rs", "w/pkg/build/x.rs", "w/other/x.rs"]);
+    let root = d.path().join("w");
+    fs::write(d.path().join(".ignore"), "other/\n").unwrap();
+    fs::write(root.join("pkg/.ignore"), "build/\n").unwrap();
+    let here = std::thread::current().id();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let q = Search::in_dir(&root).custom_filter(move |entry| {
+        assert_eq!(std::thread::current().id(), here);
+        seen.fetch_add(1, Ordering::SeqCst);
+        entry.depth() == 3
+    });
+    assert_eq!(q.explain("pkg/src/x.rs").unwrap(), Explanation::Match);
+    for part in ["other", "pkg/build"] {
+        assert_eq!(
+            q.explain(format!("{part}/x.rs")).unwrap(),
+            Explanation::Ignored(part.into())
+        );
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let panic = Search::in_dir(&root).custom_filter(|_| panic!("filter"));
+    assert!(matches!(
+        panic.explain("pkg/src/x.rs"),
+        Err(SearchError::FilterPanicked)
+    ));
+
+    let rules = root.join("pkg").join(".ignore");
+    fs::write(&rules, "build/\n{x\n").unwrap();
+    let err = q.explain("pkg/src/x.rs").unwrap_err();
+    assert!(matches!(err, SearchError::Walk(_)));
+    assert!(err.to_string().contains(&rules.display().to_string()));
+    assert_eq!(
+        q.exclude_dir("pkg").explain("pkg/src/x.rs").unwrap(),
+        Explanation::Excluded("pkg".into())
+    );
+}
+
+#[test]
+fn explain_in_a_wide_directory_agrees_with_a_lazy_walk() {
+    let d = tree(&["packages/app/src/x.rs", "packages/app/build/out.rs"]);
+    let root = d.path();
+    for i in 0..48 {
+        fs::create_dir(root.join(format!("packages/sibling{i}"))).unwrap();
+    }
+    let rules = root.join("packages/app/.ignore");
+    fs::write(&rules, "build/\n").unwrap();
+    for base in [root.to_owned(), root.join("packages")] {
+        let q = Search::in_dir(&base);
+        let lazy = q.clone().threads(1);
+        for name in ["packages/app/src/x.rs", "packages/app/build/out.rs"] {
+            let path = root.join(name);
+            let relative = path.strip_prefix(&base).unwrap();
+            assert_eq!(
+                q.explain(relative).unwrap(),
+                lazy.explain(relative).unwrap()
+            );
+        }
+    }
+
+    fs::write(&rules, "build/\n{x\n").unwrap();
+    let q = Search::in_dir(root);
+    let path = "packages/app/src/x.rs";
+    let lazy = q.clone().threads(1);
+    assert_eq!(
+        q.explain(path).unwrap_err().to_string(),
+        lazy.explain(path).unwrap_err().to_string()
+    );
+    assert_eq!(
+        q.exclude_dir("app").explain(path).unwrap(),
+        Explanation::Excluded("packages/app".into())
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn explain_links_under_a_linked_root() {
+    use std::os::unix::fs::symlink;
+    let d = tree(&["w/pkg/x.rs"]);
+    let root = d.path().join("root");
+    symlink("w", &root).unwrap();
+    symlink("pkg", root.join("link")).unwrap();
+    let q = Search::in_dir(&root);
+    assert_eq!(q.explain("pkg/x.rs").unwrap(), Explanation::Match);
+    assert_eq!(
+        q.explain("link/x.rs").unwrap(),
+        Explanation::Symlink("link".into())
+    );
+    let follow = q.follow_links(true);
+    assert_eq!(follow.explain("link/x.rs").unwrap(), Explanation::Match);
+    symlink("..", root.join("pkg/up")).unwrap();
+    let err = follow.explain("pkg/up/pkg").unwrap_err();
+    assert!(err.to_string().contains("loop"), "{err}");
+}
+
+#[test]
 fn lazy_limit_and_error_accounting() {
     let d = tree(&["one", "two", "three"]);
     let count = Arc::new(AtomicUsize::new(0));
