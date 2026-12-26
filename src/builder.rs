@@ -5,6 +5,7 @@ use crate::{
 use ignore::DirEntry;
 use std::{
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -36,7 +37,8 @@ pub enum Name {
 #[allow(clippy::struct_excessive_bools)]
 pub struct SearchBuilder {
     pub(crate) root: PathBuf,
-    pub(crate) extra: Vec<PathBuf>,
+    // Share roots across query clones without allocating for single-root searches.
+    pub(crate) extra: Option<Arc<Vec<PathBuf>>>,
     pub(crate) name: Option<Name>,
     pub(crate) strict: bool,
     pub(crate) legacy_ext: Option<String>,
@@ -64,7 +66,7 @@ impl Default for SearchBuilder {
     fn default() -> Self {
         Self {
             root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-            extra: vec![],
+            extra: None,
             name: None,
             strict: false,
             legacy_ext: None,
@@ -141,15 +143,21 @@ impl SearchBuilder {
         self
     }
 
+    pub(crate) fn extra_roots(&self) -> &[PathBuf] {
+        self.extra.as_deref().map_or(&[], Vec::as_slice)
+    }
+
     /// Replace additional roots. Overlapping roots yield each matching path once.
     pub fn more_locations(mut self, roots: Vec<impl AsRef<Path>>) -> Self {
-        self.extra = roots.into_iter().map(replace_tilde_with_home_dir).collect();
+        self.extra = (!roots.is_empty())
+            .then(|| Arc::new(roots.into_iter().map(replace_tilde_with_home_dir).collect()));
         self
     }
 
     /// Add a root without replacing existing ones.
     pub fn also_in(mut self, root: impl AsRef<Path>) -> Self {
-        self.extra.push(replace_tilde_with_home_dir(root));
+        let roots = self.extra.get_or_insert_with(Arc::default);
+        Arc::make_mut(roots).push(replace_tilde_with_home_dir(root));
         self
     }
 

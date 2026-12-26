@@ -121,7 +121,7 @@ const QUEUE: usize = 256;
 
 pub fn walker(q: &SearchBuilder) -> WalkBuilder {
     let mut walker = WalkBuilder::new(&q.root);
-    for root in &q.extra {
+    for root in q.extra_roots() {
         walker.add(root);
     }
     walker
@@ -267,7 +267,7 @@ impl Walk {
             ));
         }
         if std::iter::once(&q.root)
-            .chain(&q.extra)
+            .chain(q.extra_roots())
             .any(|p| p == Path::new("-"))
         {
             return Err(SearchError::InvalidOptions(
@@ -327,7 +327,7 @@ impl Walk {
         Ok(Self {
             source,
             stop,
-            seen: (!q.extra.is_empty()).then(HashSet::new),
+            seen: (!q.extra_roots().is_empty()).then(HashSet::new),
             remaining: q.limit,
         })
     }
