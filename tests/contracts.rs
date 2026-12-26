@@ -214,6 +214,75 @@ fn exact_names_exclude_the_whole_multi_part_extension() {
 }
 
 #[test]
+fn dedup_roots_keeps_nested_roots_and_first_visit_order() {
+    let d = tree(&["a/one", "a/sub/two", "b/three"]);
+    let a = d.path().join("a");
+    let sub = a.join("sub");
+    let b = d.path().join("b");
+    let q = Search::in_dir(&a)
+        .more_locations(vec![&b, &b, &a, &sub, &sub])
+        .dedup_roots()
+        .depth(1);
+    let expected = [a.join("one"), b.join("three"), sub.join("two")];
+    assert_eq!(
+        q.clone().threads(1).build_paths().collect::<Vec<_>>(),
+        expected
+    );
+    let mut parallel = q.threads(3).build_paths().collect::<Vec<_>>();
+    parallel.sort();
+    let mut sorted = expected;
+    sorted.sort();
+    assert_eq!(parallel, sorted);
+}
+
+#[test]
+fn dedup_roots_only_removes_current_exact_repeats() {
+    let d = tree(&["file"]);
+    let missing = d.path().join("missing");
+    let q = Search::in_dir(&missing).also_in(&missing).threads(1);
+    assert_eq!(q.build_results().filter(Result::is_err).count(), 2);
+    let once = q.dedup_roots();
+    assert_eq!(once.walk().unwrap().filter(Result::is_err).count(), 1);
+    let again = once.also_in(&missing);
+    assert_eq!(again.build_results().filter(Result::is_err).count(), 2);
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&calls);
+    let q = Search::in_dir(d.path())
+        .also_in(d.path())
+        .also_in(d.path().join("."))
+        .also_in(d.path().join("."))
+        .custom_filter(move |_| {
+            count.fetch_add(1, Ordering::Relaxed);
+            true
+        })
+        .threads(1);
+    assert_eq!(q.build_paths().count(), 1);
+    assert_eq!(calls.load(Ordering::Relaxed), 4);
+    assert_eq!(q.dedup_roots().build_paths().count(), 1);
+    assert_eq!(calls.load(Ordering::Relaxed), 6);
+}
+
+#[test]
+fn repeated_root_can_recover_mid_search_by_default() {
+    let d = tree(&["marker", "offline/file"]);
+    let offline = d.path().join("offline");
+    let marker = d.path().join("marker");
+    let late = d.path().join("late");
+    let q = Search::in_dir(&late)
+        .also_in(&marker)
+        .also_in(&late)
+        .threads(1);
+    for (query, retry) in [(q.clone(), true), (q.dedup_roots(), false)] {
+        let mut paths = query.build_paths();
+        assert_eq!(paths.next().as_ref(), Some(&marker));
+        fs::rename(&offline, &late).unwrap();
+        assert_eq!(paths.count(), usize::from(retry));
+        fs::rename(&late, &offline).unwrap();
+    }
+}
+
+#[test]
 fn glob_relative_to_each_root_and_overlapping_paths() {
     let d = tree(&[
         "source/one.rs",

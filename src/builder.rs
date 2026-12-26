@@ -4,6 +4,7 @@ use crate::{
 };
 use ignore::DirEntry;
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -150,6 +151,27 @@ impl SearchBuilder {
     /// Add a root without replacing existing ones.
     pub fn also_in(mut self, root: impl AsRef<Path>) -> Self {
         self.extra.push(replace_tilde_with_home_dir(root));
+        self
+    }
+
+    /// Remove repeated roots already configured, keeping the first occurrence.
+    ///
+    /// Compares exact native spellings after `~` expansion. Different spellings,
+    /// aliases and nested roots stay separate. Roots added later are unaffected.
+    /// Apply this after adding all roots if each should be searched only once.
+    /// Removed visits cannot retry transient errors or pick up later changes.
+    /// This also removes any callbacks and errors those visits would produce.
+    ///
+    /// ```
+    /// use rust_search::Search;
+    /// let query = Search::in_dir("src").also_in("src").dedup_roots();
+    /// let files = query.build_paths();
+    /// ```
+    pub fn dedup_roots(mut self) -> Self {
+        let mut seen = HashSet::new();
+        self.extra.retain(|root| {
+            root.as_os_str() != self.root.as_os_str() && seen.insert(root.as_os_str().to_owned())
+        });
         self
     }
 
