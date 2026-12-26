@@ -51,7 +51,7 @@ fn dotted_alternatives_filter_every_extension_by_name() {
 
 #[test]
 fn iterators_remain_shareable() {
-    fn check<T: Send + Sync>() {}
+    fn check<T: Send + Sync + Unpin>() {}
     check::<rust_search::Walk>();
     check::<rust_search::Search>();
     check::<rust_search::SearchPaths>();

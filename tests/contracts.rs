@@ -920,3 +920,115 @@ fn filters_check_the_target_of_a_linked_file_root() {
         }
     }
 }
+
+#[test]
+fn small_shallow_file_limits_respect_query_options() {
+    let d = tree(&["a", "b", ".hidden", "sub/nested", ".ignore"]);
+    let root = d.path();
+    fs::write(root.join(".ignore"), "b\n").unwrap();
+    let query = Search::in_dir(root).depth(1).limit(10);
+    assert_eq!(query.build_paths().collect::<Vec<_>>(), [root.join("a")]);
+
+    let q = query.standard_filters(false);
+    let expected = q.sorted_paths().unwrap();
+    assert_eq!(expected.len(), 4);
+    let mut paths = q.build_paths().collect::<Vec<_>>();
+    paths.sort();
+    assert_eq!(paths, expected);
+    let mut strings = q.build().collect::<Vec<_>>();
+    strings.sort();
+    assert_eq!(
+        strings,
+        expected
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+    );
+    let mut one = q.clone().limit(1).build_paths();
+    assert!(expected.contains(&one.next().unwrap()));
+    assert_eq!(one.next(), None);
+    assert_eq!(one.next(), None);
+    assert_eq!(q.clone().name_exact("b").build_paths().count(), 1);
+    assert_eq!(q.clone().exclude_glob("b").build().count(), 3);
+    assert_eq!(q.clone().max_file_size(0_u64).build_paths().count(), 0);
+    assert_eq!(q.clone().custom_filter(|_| false).build().count(), 0);
+    assert_eq!(q.clone().min_depth(2).build_paths().count(), 0);
+    assert_eq!(q.clone().threads(257).build_paths().count(), 0);
+    assert_eq!(q.clone().also_in(root.join("sub")).build().count(), 5);
+    let missing = q.location(root.join("missing"));
+    assert_eq!(missing.build_paths().count(), 0);
+    assert!(missing.build_results().next().unwrap().is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn small_shallow_file_limits_follow_only_explicit_links() {
+    use std::os::unix::fs::symlink;
+    let d = tree(&["dir/file"]);
+    let root = d.path().join("link");
+    symlink("dir", &root).unwrap();
+    symlink("file", root.join("alias")).unwrap();
+    symlink("missing", root.join("broken")).unwrap();
+    let q = Search::in_dir(&root)
+        .standard_filters(false)
+        .depth(1)
+        .limit(10);
+    assert_eq!(q.build_paths().collect::<Vec<_>>(), [root.join("file")]);
+    assert_eq!(q.clone().follow_links(true).build_paths().count(), 2);
+    let link = root.join("alias");
+    assert_eq!(q.location(&link).build_paths().collect::<Vec<_>>(), [link]);
+}
+
+#[test]
+fn shallow_files_observe_the_root_on_first_read_and_stay_exhausted() {
+    let d = tempdir().unwrap();
+    let root = d.path().join("file");
+    let q = Search::in_dir(&root)
+        .standard_filters(false)
+        .depth(1)
+        .limit(2);
+    let mut paths = q.build_paths();
+    fs::write(&root, "hello").unwrap();
+    assert_eq!(paths.next().as_ref(), Some(&root));
+    assert_eq!(paths.next(), None);
+
+    fs::remove_file(&root).unwrap();
+    let mut missing = q.build_paths();
+    assert_eq!(missing.next(), None);
+    fs::write(&root, "hello").unwrap();
+    assert_eq!(missing.next(), None);
+    assert_eq!(q.build_paths().next(), Some(root));
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn shallow_files_match_the_walker_for_native_names_and_links() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt, os::unix::fs::symlink};
+    let d = tree(&["file", "sub/nested"]);
+    let root = d.path();
+    fs::hard_link(root.join("file"), root.join("second")).unwrap();
+    fs::write(root.join(OsStr::from_bytes(b"native-\xff")), "").unwrap();
+    symlink("sub", root.join("dir-link")).unwrap();
+    symlink("file", root.join("file-link")).unwrap();
+    symlink("missing", root.join("broken")).unwrap();
+
+    let q = Search::in_dir(root)
+        .standard_filters(false)
+        .depth(1)
+        .limit(10);
+    let mut expected = q.build_results().collect::<Result<Vec<_>, _>>().unwrap();
+    expected.sort();
+    assert_eq!(expected.len(), 3);
+    let mut paths = q.build_paths().collect::<Vec<_>>();
+    paths.sort();
+    assert_eq!(paths, expected);
+    let mut strings = q.build().collect::<Vec<_>>();
+    strings.sort();
+    assert_eq!(
+        strings,
+        expected
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+    );
+}

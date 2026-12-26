@@ -128,7 +128,9 @@ These recipes express the same intent. Defaults differ across tools, especially 
 
 ### Existing 2.x callers
 
-`SearchBuilder::default()` retains mixed entry types, including matching roots. `search_input` and `ext` retain regex support, including `ext("(js|ts)")`. Invalid legacy syntax falls back to literal text. Use explicit literal methods for user input. `build()` and `build_paths()` skip errors. Use `build_results()` for fallible paths. These three methods default to parallel traversal except on Linux musl, where they use a lazy walk. Set `.threads(0)` to opt in to automatic parallelism there.
+`SearchBuilder::default()` retains mixed entry types, including matching roots. `search_input` and `ext` retain regex support, including `ext("(js|ts)")`. Invalid legacy syntax falls back to literal text. Use explicit literal methods for user input. `build()` and `build_paths()` skip errors. Use `build_results()` for fallible paths. These three methods normally default to parallel traversal. On Linux musl they default to a lazy walk.
+
+With an absolute directory path, `Search::in_dir(dir).standard_filters(false).depth(1).limit(10)` opens the directory on the first call to `next()` for both `build()` and `build_paths()`. This applies to limits from 1 to 10 with one root and no other filters or traversal options. The sample can vary with directory order and changes before iteration. Turning off standard filters includes hidden and ignored files. Use `.threads(0)` to request automatic parallelism explicitly.
 
 **Migrating a directory blacklist?** With the legacy `SearchBuilder::default().build()` and no explicit entry type, custom predicates also prune rejected child directories. Size and date filters only check results, at every depth. With `Search::in_dir`, explicit entry types or native iterators, predicates select results only. Move any directory restrictions to `exclude_dirs` or `exclude_glob` before switching.
 
