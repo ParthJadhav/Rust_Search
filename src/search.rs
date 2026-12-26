@@ -1,12 +1,13 @@
 use crate::{
     filter::{matches_all, FilterType},
     matcher::{relative, Matcher},
-    SearchBuilder, SearchError,
+    SearchBuilder, SearchError, SearchTarget,
 };
 use flume::{Receiver, RecvTimeoutError, SendTimeoutError, TrySendError};
 use ignore::{DirEntry, WalkBuilder, WalkState};
 use std::{
     collections::HashSet,
+    fs,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -77,11 +78,83 @@ impl Default for Search {
 }
 
 /// Native paths with errors skipped. See [`SearchBuilder::build_paths`].
-pub struct SearchPaths(pub(crate) SearchResults);
+pub struct SearchPaths(PathSource);
+
+enum PathSource {
+    Walk(SearchResults),
+    Files {
+        root: Option<PathBuf>,
+        entries: Option<fs::ReadDir>,
+        remaining: usize,
+    },
+}
+
+impl SearchPaths {
+    pub(crate) fn new(q: &SearchBuilder, legacy: bool) -> Self {
+        // Only immediate, unfiltered files need no ignore or matcher state.
+        // The parallel walker can read the whole directory before its first hit.
+        if let Some(remaining @ 1..=10) = q.limit {
+            if q.threads.is_none()
+                && q.depth == Some(1)
+                && q.min_depth == 0
+                && q.target == Some(SearchTarget::Files)
+                && q.extra.is_empty()
+                && q.root != Path::new("-")
+                && !q.standard
+                && !q.git_ignore
+                && q.hidden
+                && !q.follow
+                && !q.same_fs
+                && q.name.is_none()
+                && q.legacy_ext.is_none()
+                && q.extensions.is_empty()
+                && q.includes.is_empty()
+                && q.excludes.is_empty()
+                && q.excluded_dirs.is_empty()
+                && q.filters.is_empty()
+                && q.max_bytes.is_none()
+                && q.recent.is_none()
+            {
+                return Self(PathSource::Files {
+                    root: Some(q.root.clone()),
+                    entries: None,
+                    remaining,
+                });
+            }
+        }
+        Self(PathSource::Walk(SearchResults::new(q, legacy)))
+    }
+}
+
 impl Iterator for SearchPaths {
     type Item = PathBuf;
     fn next(&mut self) -> Option<PathBuf> {
-        self.0.by_ref().find_map(Result::ok)
+        match &mut self.0 {
+            PathSource::Walk(results) => results.find_map(Result::ok),
+            PathSource::Files {
+                root,
+                entries,
+                remaining,
+            } => {
+                // Follow an explicit root link, but never a child link.
+                if let Some(path) = root.take() {
+                    let metadata = fs::metadata(&path).ok()?;
+                    if !metadata.is_dir() {
+                        return metadata.is_file().then_some(path);
+                    }
+                    *entries = fs::read_dir(path).ok();
+                }
+                let file = entries.as_mut()?.find_map(|entry| {
+                    let entry = entry.ok()?;
+                    entry.file_type().ok()?.is_file().then(|| entry.path())
+                });
+                *remaining -= 1;
+                if *remaining == 0 || file.is_none() {
+                    *entries = None;
+                }
+                file
+            }
+        }
     }
 }
 impl Default for SearchPaths {
@@ -405,3 +478,27 @@ impl Iterator for Walk {
     }
 }
 impl std::iter::FusedIterator for Walk {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shallow_sampling_requires_implicit_threads() {
+        let dir = tempfile::tempdir().unwrap();
+        let q = Search::in_dir(dir.path())
+            .standard_filters(false)
+            .depth(1)
+            .limit(1);
+        assert!(matches!(q.build_paths().0, PathSource::Files { .. }));
+        let Search(paths) = q.clone().limit(10).build();
+        assert!(matches!(paths.0, PathSource::Files { .. }));
+        for threads in [0, 1, 2] {
+            assert!(matches!(
+                q.clone().threads(threads).build_paths().0,
+                PathSource::Walk(_)
+            ));
+        }
+        assert!(matches!(q.limit(11).build_paths().0, PathSource::Walk(_)));
+    }
+}

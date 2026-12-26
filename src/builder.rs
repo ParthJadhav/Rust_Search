@@ -116,21 +116,25 @@ impl SearchBuilder {
     }
 
     /// Stream display strings, skipping errors and replacing invalid UTF-8.
-    /// Like [`Self::build_paths`] and [`Self::build_results`], defaults to a
-    /// parallel walk except on Linux musl, where the default is lazy.
+    /// Normally parallel, or lazy on Linux musl. With default thread settings,
+    /// this and [`Self::build_paths`] also read lazily for a single files-only
+    /// root with `standard_filters(false)`, `depth(1)`, a limit from 1 to 10
+    /// and no other filters or traversal options.
     /// With no explicit entry type, a child directory rejected by a custom
     /// predicate is not searched. Size and date filters only check results, at
     /// every depth. Use [`Self::walk`] for native entries and result-only predicates.
     pub fn build(&self) -> Search {
-        Search(SearchPaths(SearchResults::new(self, self.target.is_none())))
+        Search(SearchPaths::new(self, self.target.is_none()))
     }
 
     /// Stream native paths, skipping errors including invalid query patterns.
+    /// Uses the same traversal defaults as [`Self::build`].
     pub fn build_paths(&self) -> SearchPaths {
-        SearchPaths(self.build_results())
+        SearchPaths::new(self, false)
     }
 
     /// Stream native paths and errors. Setup failures are the first and only item.
+    /// Defaults to parallel traversal except on Linux musl, where it is lazy.
     pub fn build_results(&self) -> SearchResults {
         SearchResults::new(self, false)
     }
