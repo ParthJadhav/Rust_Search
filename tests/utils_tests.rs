@@ -31,6 +31,42 @@ fn similarity_sort_root_like_paths() {
 }
 
 #[test]
+fn similarity_sort_empty_query_only_promotes_empty_paths() {
+    let mut paths = ["z", "/", "文件", "a"].map(String::from).to_vec();
+    similarity_sort(&mut paths, "");
+    assert_eq!(paths, ["z", "/", "文件", "a"]);
+
+    paths.push(String::new());
+    similarity_sort(&mut paths, "");
+    assert_eq!(paths, ["", "z", "/", "文件", "a"]);
+}
+
+#[test]
+fn similarity_sort_checks_for_shared_characters_after_lowercasing() {
+    let mut paths = ["z", "/", "dir/k"].map(String::from).to_vec();
+    similarity_sort(&mut paths, "文件");
+    assert_eq!(paths, ["z", "/", "dir/k"]);
+    similarity_sort(&mut paths, "K");
+    assert_eq!(paths, ["dir/k", "z", "/"]);
+
+    paths.push("dir/文件".into());
+    similarity_sort(&mut paths, "文件");
+    assert_eq!(paths, ["dir/文件", "dir/k", "z", "/"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn similarity_sort_matches_lossy_names_without_changing_path_bytes() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let invalid = PathBuf::from(OsStr::from_bytes(b"dir/\xff"));
+    let mut paths = [PathBuf::from("z"), invalid.clone()];
+    similarity_sort_paths(&mut paths, "\u{fffd}");
+    assert_eq!(paths, [invalid, PathBuf::from("z")]);
+}
+
+#[test]
 fn similarity_sort_single_element() {
     let mut v = vec!["only.txt".to_string()];
     similarity_sort(&mut v, "only");

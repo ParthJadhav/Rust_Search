@@ -77,6 +77,20 @@ pub fn similarity_sort_paths(vector: &mut [PathBuf], input: &str) {
 
 fn similarity_sort_impl<T: AsRef<Path>>(vector: &mut [T], input: &str) {
     let input = input.to_lowercase();
+    // A stable sort is a no-op when every score is zero. An empty path
+    // matches an empty query exactly, so keep scoring in that case.
+    if input.is_empty() {
+        if vector.iter().all(|p| !p.as_ref().as_os_str().is_empty()) {
+            return;
+        }
+    } else if !input.bytes().any(|b| b.is_ascii())
+        && vector.iter().all(|p| p.as_ref().as_os_str().is_ascii())
+    {
+        // ASCII names stay ASCII after lowercasing and share no characters
+        // with this query. Check the query after lowercasing (K becomes k).
+        return;
+    }
+
     // Jaro-Winkler is a nonnegative finite score. The bit ordering agrees
     // with numeric ordering, so the stable cached-key sort computes it once.
     vector.sort_by_cached_key(|path| {
