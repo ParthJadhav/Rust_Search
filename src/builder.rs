@@ -122,48 +122,13 @@ impl SearchBuilder {
     /// With no explicit entry type, a child directory rejected by a custom
     /// predicate is not searched. Size and date filters only check results, at
     /// every depth. Use [`Self::walk`] for native entries and result-only predicates.
-    /// Identical roots follow the same rules as [`Self::build_paths`].
     pub fn build(&self) -> Search {
-        Search(self.skipping_errors(self.target.is_none()))
+        Search(SearchPaths(SearchResults::new(self, self.target.is_none())))
     }
 
     /// Stream native paths, skipping errors including invalid query patterns.
-    ///
-    /// Without a limit, custom predicate or metadata filter, each identical
-    /// root spelling (after `~` expansion) is searched once. Repeating a root
-    /// won't pick up later changes or retry a transient I/O error. Use
-    /// [`Self::build_results`] to visit each supplied root and observe errors.
     pub fn build_paths(&self) -> SearchPaths {
-        self.skipping_errors(false)
-    }
-
-    fn skipping_errors(&self, legacy: bool) -> SearchPaths {
-        let unique = self.distinct_roots();
-        SearchPaths(SearchResults::new(unique.as_ref().unwrap_or(self), legacy))
-    }
-
-    fn distinct_roots(&self) -> Option<Self> {
-        if self.extra.is_empty()
-            || self.limit.is_some()
-            || !self.filters.is_empty()
-            || self.max_bytes.is_some()
-            || self.recent.is_some()
-        {
-            return None;
-        }
-
-        // Path equality ignores some spelling differences. Keep those roots
-        // separate and only copy the query if we find an exact repeat.
-        let mut seen = HashSet::new();
-        seen.insert(self.root.as_os_str());
-        let mut rest = self.extra.iter();
-        let first_repeat = rest.position(|root| !seen.insert(root.as_os_str()))?;
-        let mut query = self.clone();
-        query.extra.truncate(first_repeat);
-        query
-            .extra
-            .extend(rest.filter(|root| seen.insert(root.as_os_str())).cloned());
-        Some(query)
+        SearchPaths(self.build_results())
     }
 
     /// Stream native paths and errors. Setup failures are the first and only item.
@@ -186,6 +151,27 @@ impl SearchBuilder {
     /// Add a root without replacing existing ones.
     pub fn also_in(mut self, root: impl AsRef<Path>) -> Self {
         self.extra.push(replace_tilde_with_home_dir(root));
+        self
+    }
+
+    /// Remove repeated roots already configured, keeping the first occurrence.
+    ///
+    /// Compares exact native spellings after `~` expansion. Different spellings,
+    /// aliases and nested roots stay separate. Roots added later are unaffected.
+    /// Apply this after adding all roots if each should be searched only once.
+    /// Removed visits cannot retry transient errors or pick up later changes.
+    /// This also removes any callbacks and errors those visits would produce.
+    ///
+    /// ```
+    /// use rust_search::Search;
+    /// let query = Search::in_dir("src").also_in("src").dedup_roots();
+    /// let files = query.build_paths();
+    /// ```
+    pub fn dedup_roots(mut self) -> Self {
+        let mut seen = HashSet::new();
+        self.extra.retain(|root| {
+            root.as_os_str() != self.root.as_os_str() && seen.insert(root.as_os_str().to_owned())
+        });
         self
     }
 
