@@ -93,9 +93,9 @@ impl SearchBuilder {
         }
         let walk = crate::Walk::with_token(self, self.threads.unwrap_or(1), false, token.clone())?;
         let roots = std::iter::once(&self.root)
-            .chain(&self.extra)
+            .chain(self.extra_roots())
             .map(|root| {
-                let normalized = if self.extra.is_empty() {
+                let normalized = if self.extra_roots().is_empty() {
                     root.clone()
                 } else {
                     absolute(root)?

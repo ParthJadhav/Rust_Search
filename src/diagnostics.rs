@@ -41,7 +41,7 @@ impl SearchBuilder {
             ));
         }
         let mut q = self.clone();
-        q.extra.clear();
+        q.extra = None;
         let matcher = Matcher::new(&q)?;
         let depth = relative.components().count();
         if depth < q.min_depth || q.depth.map_or(false, |max| depth > max) {

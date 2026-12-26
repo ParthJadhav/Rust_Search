@@ -214,6 +214,29 @@ fn exact_names_exclude_the_whole_multi_part_extension() {
 }
 
 #[test]
+fn extra_roots_are_independent_across_query_clones() {
+    let d = tree(&["a/one", "b/two", "c/three"]);
+    let root = d.path();
+    let q = Search::in_dir(root.join("a")).more_locations(vec![root.join("b")]);
+    let added = q.clone().also_in(root.join("c"));
+    let replaced = q.clone().more_locations(vec![root.join("c")]);
+    let cleared = q.clone().more_locations(Vec::<&Path>::new());
+
+    assert_eq!(paths(&added, root), ["a/one", "b/two", "c/three"]);
+    assert_eq!(paths(&replaced, root), ["a/one", "c/three"]);
+    assert_eq!(paths(&cleared, root), ["a/one"]);
+    assert_eq!(paths(&q, root), ["a/one", "b/two"]);
+}
+
+#[test]
+fn explain_ignores_invalid_extra_roots_without_changing_the_query() {
+    let d = tree(&["one"]);
+    let q = Search::in_dir(d.path()).also_in("-");
+    assert_eq!(q.explain("one").unwrap(), Explanation::Match);
+    assert!(matches!(q.walk(), Err(SearchError::InvalidOptions(_))));
+}
+
+#[test]
 fn glob_relative_to_each_root_and_overlapping_paths() {
     let d = tree(&[
         "source/one.rs",
