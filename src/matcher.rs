@@ -2,7 +2,12 @@ use crate::{builder::Name, filter, SearchBuilder, SearchError, SearchTarget};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use ignore::DirEntry;
 use regex::{Regex, RegexBuilder};
-use std::{ffi::OsStr, path::Path, sync::Arc, time::SystemTime};
+use std::{
+    ffi::OsStr,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::SystemTime,
+};
 
 /// Strip exactly the components below the root that produced this entry.
 /// Choosing a root by prefix is ambiguous when roots overlap.
@@ -36,7 +41,7 @@ fn expression(
     insensitive: bool,
     exact: bool,
     legacy: bool,
-) -> Result<Regex, SearchError> {
+) -> Result<Regex, regex::Error> {
     let compile = |s: &str| {
         let pattern = if exact {
             format!(r"\A(?:{s})\z")
@@ -48,14 +53,43 @@ fn expression(
             .build()
     };
     match compile(text) {
-        Err(regex::Error::Syntax(_)) if legacy => Ok(compile(&regex::escape(text))?),
-        other => Ok(other?),
+        Err(regex::Error::Syntax(_)) if legacy => compile(&regex::escape(text)),
+        other => other,
+    }
+}
+
+type CompiledRegex = Result<Arc<Regex>, regex::Error>;
+
+pub struct NameRegex {
+    pattern: String,
+    // Explicit regexes supply their own anchors, so only ignore_case affects compilation.
+    compiled: Mutex<[Option<CompiledRegex>; 2]>,
+}
+
+impl NameRegex {
+    pub(crate) const fn new(pattern: String) -> Self {
+        Self {
+            pattern,
+            compiled: Mutex::new([None, None]),
+        }
+    }
+
+    fn compile(&self, insensitive: bool) -> CompiledRegex {
+        let mut compiled = self
+            .compiled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        compiled[usize::from(insensitive)]
+            .get_or_insert_with(|| {
+                expression(&self.pattern, insensitive, false, false).map(Arc::new)
+            })
+            .clone()
     }
 }
 
 pub struct Matcher {
     query: SearchBuilder,
-    name: Option<Regex>,
+    name: Option<Arc<Regex>>,
     extension: Option<Regex>,
     /// One per multi-part extension such as `tar.gz`, capturing the stem.
     endings: Vec<Regex>,
@@ -69,14 +103,14 @@ impl Matcher {
     pub(crate) fn new(q: &SearchBuilder) -> Result<Self, SearchError> {
         let name = match &q.name {
             None => None,
-            Some(Name::Literal(s)) => Some(expression(
+            Some(Name::Literal(s)) => Some(Arc::new(expression(
                 &regex::escape(s),
                 q.insensitive,
                 q.strict,
                 false,
-            )?),
-            Some(Name::Legacy(s)) => Some(expression(s, q.insensitive, q.strict, true)?),
-            Some(Name::Regex(s)) => Some(expression(s, q.insensitive, false, false)?),
+            )?)),
+            Some(Name::Legacy(s)) => Some(Arc::new(expression(s, q.insensitive, q.strict, true)?)),
+            Some(Name::Regex(re)) => Some(re.compile(q.insensitive)?),
         };
         let extension = if let Some(s) = &q.legacy_ext {
             Some(expression(s, q.insensitive, true, true)?)
@@ -212,5 +246,23 @@ impl Exclusions {
                 .iter()
                 .any(|d| !d.as_os_str().is_empty() && path.ends_with(d)))
             || (!self.patterns.is_empty() && self.patterns.is_match(relative))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Arc, Matcher, SearchBuilder};
+
+    #[test]
+    fn clones_share_compiled_name_regexes_by_case_mode() {
+        let query = SearchBuilder::default().name_regex("abc");
+        let folded = query.clone().ignore_case();
+        let strict = query.clone().strict();
+        let compiled = |q: &SearchBuilder| Matcher::new(q).unwrap().name.unwrap();
+        let sensitive = compiled(&query);
+        let insensitive = compiled(&folded);
+        assert!(!Arc::ptr_eq(&sensitive, &insensitive));
+        assert!(Arc::ptr_eq(&sensitive, &compiled(&strict)));
+        assert!(Arc::ptr_eq(&insensitive, &compiled(&folded)));
     }
 }

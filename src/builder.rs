@@ -1,10 +1,11 @@
 use crate::{
-    filter::FilterType, utils::replace_tilde_with_home_dir, Search, SearchError, SearchPaths,
-    SearchResults, Walk,
+    filter::FilterType, matcher::NameRegex, utils::replace_tilde_with_home_dir, Search,
+    SearchError, SearchPaths, SearchResults, Walk,
 };
 use ignore::DirEntry;
 use std::{
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -25,7 +26,7 @@ pub enum SearchTarget {
 pub enum Name {
     Legacy(String),
     Literal(String),
-    Regex(String),
+    Regex(Arc<NameRegex>),
 }
 
 /// A reusable query. Start with [`Search::in_dir`] for regular files.
@@ -178,8 +179,9 @@ impl SearchBuilder {
 
     /// Match a regular expression against the complete filename, including extension.
     /// Use anchors for a whole-name match. Invalid expressions produce an error.
+    /// The query and its clones share the compiled expression for each case mode.
     pub fn name_regex(mut self, pattern: impl Into<String>) -> Self {
-        self.name = Some(Name::Regex(pattern.into()));
+        self.name = Some(Name::Regex(Arc::new(NameRegex::new(pattern.into()))));
         self.strict = false;
         self
     }
