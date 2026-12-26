@@ -792,6 +792,7 @@ fn file_globs_filter_before_callbacks_and_still_prune_directories() {
         .glob("**/keep*")
         .exclude_glob("generated")
         .exclude_glob("**/keep-secret.rs");
+    let query = (0..32).fold(query, |q, i| q.exclude_glob(format!("**/*{i}*draft*")));
     let checked = query.clone().custom_filter(|entry| {
         assert_eq!(entry.file_name(), "keep.rs");
         true

@@ -101,16 +101,20 @@ impl Matcher {
                 expression(&pattern, q.insensitive, true, false)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        // Move at most one positive check ahead of a set of exclusions.
-        // Keep exclusions first when they could skip a list of alternatives,
-        // multipart captures or a user-supplied regex.
-        let defer_file_exclusions = q.excludes.len() > 1
+        // Move at most one positive check ahead of a large set. Short lists
+        // were cheap in the walk benchmarks. Even in large sets, globset can
+        // check a blanket extension like **/*.rs before expensive patterns.
+        let defer_file_exclusions = q.excludes.len() >= 16
             && q.legacy_ext.is_none()
             && endings.is_empty()
             && matches!(
                 (&q.name, q.extensions.as_slice(), q.includes.as_slice()),
                 (Some(Name::Literal(_)), [], []) | (None, [_], []) | (None, [], [_])
-            );
+            )
+            && !q.excludes.iter().any(|pattern| {
+                let name = pattern.strip_prefix("**/").unwrap_or(pattern);
+                matches!(name, "*" | "**") || name.starts_with("*.")
+            });
         Ok(Self {
             defer_file_exclusions,
             query: q.clone(),
@@ -241,11 +245,28 @@ mod tests {
     use super::{Matcher, SearchError};
     use crate::Search;
 
+    fn many_exclusions() -> crate::SearchBuilder {
+        (0..32).fold(Search::in_dir("."), |q, i| {
+            q.exclude_glob(format!("**/*{i}*draft*"))
+        })
+    }
+
+    #[test]
+    fn cheap_exclusions_still_run_before_an_include() {
+        let small = Search::in_dir(".").exclude_glob("a*").exclude_glob("b*");
+        for query in [
+            small,
+            many_exclusions().exclude_glob("*.rs"),
+            many_exclusions().exclude_glob("**/*.rs"),
+        ] {
+            let matcher = Matcher::new(&query.glob("tenant-*-*")).unwrap();
+            assert!(!matcher.defer_file_exclusions);
+        }
+    }
+
     #[test]
     fn file_exclusions_can_short_circuit_alternative_lists() {
-        let query = Search::in_dir(".")
-            .exclude_glob("*.rs")
-            .exclude_glob("*.txt");
+        let query = many_exclusions();
         let deferred = |q| Matcher::new(&q).unwrap().defer_file_exclusions;
         let include = query.clone().glob("src/*.rs");
         assert!(deferred(include.clone()));
@@ -262,9 +283,9 @@ mod tests {
         let entry = ignore::Walk::new(&path).next().unwrap().unwrap();
         std::fs::remove_file(&path).unwrap();
 
-        let query = Search::in_dir(&path)
+        let query = many_exclusions()
+            .location(&path)
             .extensions(["rs"])
-            .exclude_glob("*.tmp")
             .max_file_size(10_u64);
         assert!(matches!(
             Matcher::new(&query).unwrap().matches(&entry),
