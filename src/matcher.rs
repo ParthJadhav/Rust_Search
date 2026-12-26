@@ -194,6 +194,21 @@ impl Matcher {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn indexed_directory_names_preserve_raw_bytes() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let skip = OsStr::from_bytes(b"dir\xfe");
+    let keep = OsStr::from_bytes(b"dir\xff");
+    let query = crate::Search::in_dir(".")
+        .exclude_dirs((0..16).map(|i| i.to_string()))
+        .exclude_dir(skip);
+    let exclusions = Exclusions::new(&query).unwrap();
+    assert!(exclusions.excludes_dir(&Path::new("src").join(skip)));
+    assert!(!exclusions.excludes_dir(&Path::new("src").join(keep)));
+}
+
 pub struct Exclusions {
     names: std::collections::HashSet<std::ffi::OsString>,
     suffixes: Vec<std::path::PathBuf>,

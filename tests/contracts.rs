@@ -300,7 +300,8 @@ fn directory_names_and_suffixes_prune_the_same_paths_in_walk_and_explain() {
     assert_eq!(q.explain("other/cache").unwrap(), Explanation::Match);
 }
 
-#[cfg(unix)]
+// macOS rejects these names on disk. The matcher test covers all Unix targets.
+#[cfg(target_os = "linux")]
 #[test]
 fn directory_exclusions_distinguish_non_utf8_names() {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
