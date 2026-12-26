@@ -122,12 +122,12 @@ impl SearchBuilder {
     /// predicate is not searched. Size and date filters only check results, at
     /// every depth. Use [`Self::walk`] for native entries and result-only predicates.
     pub fn build(&self) -> Search {
-        Search(SearchPaths(SearchResults::new(self, self.target.is_none())))
+        Search(SearchPaths::new(self, self.target.is_none()))
     }
 
     /// Stream native paths, skipping errors including invalid query patterns.
     pub fn build_paths(&self) -> SearchPaths {
-        SearchPaths(self.build_results())
+        SearchPaths::new(self, false)
     }
 
     /// Stream native paths and errors. Setup failures are the first and only item.

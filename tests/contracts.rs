@@ -337,6 +337,48 @@ fn explain_ignored_path_beside_hidden_broken_symlinks() {
 }
 
 #[test]
+fn zero_limit_preserves_setup_errors_for_fallible_searches() {
+    let d = tree(&["one.rs"]);
+    let q = Search::in_dir(d.path()).limit(0);
+    for invalid in [
+        q.clone().name_regex("["),
+        q.clone().glob("["),
+        q.clone().min_depth(2).depth(1),
+        q.clone().threads(257),
+    ] {
+        assert!(invalid.build().next().is_none());
+        assert!(invalid.build_paths().next().is_none());
+        assert!(invalid.walk().is_err());
+        assert!(invalid.sorted_paths().is_err());
+        let mut results = invalid.build_results();
+        assert!(matches!(results.next(), Some(Err(_))));
+        assert!(results.next().is_none());
+    }
+    #[cfg(feature = "fuzzy")]
+    assert!(matches!(q.snapshot(), Err(SearchError::InvalidOptions(_))));
+    assert_eq!(q.explain("one.rs").unwrap(), Explanation::Match);
+    assert!(matches!(
+        q.name_regex("[").explain("one.rs"),
+        Err(SearchError::Regex(_))
+    ));
+}
+
+#[test]
+fn zero_limit_skips_results_even_with_large_filters() {
+    let d = tree(&["one.rs", "two.rs"]);
+    let q = Search::in_dir(d.path())
+        .threads(1)
+        .name_regex(r"\w+\.rs$")
+        .extensions((0..4096).map(|i| format!("ext{i}")).chain(["rs".into()]))
+        .limit(0);
+    assert!(q.build().next().is_none());
+    assert!(q.build_paths().next().is_none());
+    let one = q.limit(1);
+    assert_eq!(one.build().count(), 1);
+    assert_eq!(one.build_paths().count(), 1);
+}
+
+#[test]
 fn lazy_limit_and_error_accounting() {
     let d = tree(&["one", "two", "three"]);
     let count = Arc::new(AtomicUsize::new(0));
@@ -351,6 +393,7 @@ fn lazy_limit_and_error_accounting() {
     assert!(iter.next().is_none());
     assert_eq!(count.load(Ordering::SeqCst), 1);
     assert_eq!(q.clone().limit(0).build().count(), 0);
+    assert_eq!(q.clone().limit(0).build_paths().count(), 0);
     assert_eq!(count.load(Ordering::SeqCst), 1);
     let mut it = Search::in_dir(d.path().join("missing"))
         .also_in(d.path())
