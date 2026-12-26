@@ -337,6 +337,66 @@ fn explain_ignored_path_beside_hidden_broken_symlinks() {
 }
 
 #[test]
+fn parallel_depth_limit_keeps_files_and_directory_callbacks() {
+    let d = tree(&[
+        "pkg/report.rs",
+        "pkg/report-cache/deeper.rs",
+        "pkg/report.txt",
+        "other/report.rs",
+    ]);
+    let root = d.path();
+    let q = Search::in_dir(root)
+        .threads(4)
+        .depth(2)
+        .name_contains("report")
+        .exclude_dir("other")
+        .exclude_glob("pkg/*.txt");
+    let file = root.join("pkg").join("report.rs");
+    let dir = root.join("pkg").join("report-cache");
+    assert_eq!(q.build().collect::<Vec<_>>(), [file.to_string_lossy()]);
+    assert_eq!(q.build_paths().collect::<Vec<_>>(), [file]);
+    assert_eq!(
+        q.directories().build_paths().collect::<Vec<_>>(),
+        std::slice::from_ref(&dir)
+    );
+
+    let seen = Arc::new(AtomicUsize::new(0));
+    let visits = seen.clone();
+    let legacy = SearchBuilder::default()
+        .location(root)
+        .threads(4)
+        .depth(2)
+        .custom_filter(move |entry| {
+            if entry.path() == dir {
+                visits.fetch_add(1, Ordering::SeqCst);
+            }
+            true
+        });
+    assert!(legacy.build().any(|p| p.ends_with("report-cache")));
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn parallel_depth_limit_preserves_ignore_errors_for_fallible_searches() {
+    let d = tree(&["pkg/report.rs", "pkg/cache/.ignore"]);
+    let root = d.path();
+    fs::write(root.join("pkg/cache/.ignore"), "{invalid\n").unwrap();
+    let q = Search::in_dir(root)
+        .threads(2)
+        .depth(2)
+        .name_contains("report");
+    let file = root.join("pkg").join("report.rs");
+    assert_eq!(q.build().collect::<Vec<_>>(), [file.to_string_lossy()]);
+    assert_eq!(q.build_paths().collect::<Vec<_>>(), [file]);
+    assert!(q
+        .build_results()
+        .any(|r| matches!(r, Err(SearchError::Walk(_)))));
+    assert!(matches!(q.sorted_paths(), Err(SearchError::Walk(_))));
+    #[cfg(feature = "fuzzy")]
+    assert!(matches!(q.snapshot(), Err(SearchError::Walk(_))));
+}
+
+#[test]
 fn lazy_limit_and_error_accounting() {
     let d = tree(&["one", "two", "three"]);
     let count = Arc::new(AtomicUsize::new(0));
