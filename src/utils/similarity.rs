@@ -1,37 +1,65 @@
-// Each bit marks one position in the lowercased query. Reuse this index for
-// the entire sort, including when every filename is different.
+use std::collections::BTreeMap;
+
+// Index Unicode scalar positions, as counted by strsim. Keep the common
+// ASCII lookups in a direct table, even when only one input is ASCII.
 pub(super) fn scorer(query: &str) -> impl Fn(&str) -> f64 + '_ {
-    let positions = (!query.is_empty() && query.len() <= 128 && query.is_ascii()).then(|| {
-        let mut positions = [0_u128; 128];
-        for (i, byte) in query.bytes().enumerate() {
-            positions[byte as usize] |= 1 << i;
+    let len = query.chars().take(129).count();
+    let mut ascii = [0_u128; 128];
+    let mut other = BTreeMap::new();
+    let mut chars = ['\0'; 128];
+    if len <= 128 {
+        for (i, ch) in query.chars().enumerate() {
+            chars[i] = ch;
+            let mask = if ch.is_ascii() {
+                &mut ascii[ch as usize]
+            } else {
+                other.entry(ch).or_default()
+            };
+            *mask |= 1 << i;
         }
-        positions
-    });
-    move |name| match &positions {
-        Some(index) if name.is_ascii() => ascii_score(name.as_bytes(), query.as_bytes(), index),
-        _ => strsim::jaro_winkler(name, query),
+    }
+    move |name| {
+        if len == 0 || len > 128 {
+            strsim::jaro_winkler(name, query)
+        } else if len == query.len() && name.is_ascii() {
+            score(name.bytes(), name.len(), query.as_bytes(), |b| {
+                ascii[b as usize]
+            })
+        } else {
+            score(name.chars(), name.chars().count(), &chars[..len], |ch| {
+                if ch.is_ascii() {
+                    ascii[ch as usize]
+                } else {
+                    other.get(&ch).copied().unwrap_or_default()
+                }
+            })
+        }
     }
 }
 
 #[allow(clippy::suboptimal_flops)] // Fusing the prefix bonus would change rounding.
-fn ascii_score(name: &[u8], query: &[u8], positions: &[u128; 128]) -> f64 {
-    let radius = (name.len().max(query.len()) / 2).saturating_sub(1);
+fn score<T: Copy + Eq + Default>(
+    name: impl Iterator<Item = T> + Clone,
+    name_len: usize,
+    query: &[T],
+    positions: impl Fn(T) -> u128,
+) -> f64 {
+    let radius = (name_len.max(query.len()) / 2).saturating_sub(1);
     let mut used = 0_u128;
-    let mut name_matches = [0_u8; 128];
+    let mut name_matches = [T::default(); 128];
     let mut count = 0;
 
     // Like strsim, walk the name in order and take the first unused equal
     // character in the window. Stop when its left edge reaches query.len(),
     // so the shift is always below 128, even for arbitrarily long names.
-    for (i, &byte) in name.iter().take(query.len() + radius).enumerate() {
+    for (i, ch) in name.clone().take(query.len() + radius).enumerate() {
         let window = u128::MAX << i.saturating_sub(radius);
-        let available = positions[byte as usize] & !used & window;
+        let available = positions(ch) & !used & window;
         if available != 0 && available.trailing_zeros() as usize <= i + radius {
             // x & -x isolates the lowest set bit. Each match consumes one
-            // distinct query position, so at most 128 bytes are recorded.
+            // distinct query position, so at most 128 characters are recorded.
             used |= available & available.wrapping_neg();
-            name_matches[count] = byte;
+            name_matches[count] = ch;
             count += 1;
         }
     }
@@ -41,21 +69,20 @@ fn ascii_score(name: &[u8], query: &[u8], positions: &[u128; 128]) -> f64 {
 
     // Compare the two matched subsequences in their original orders.
     let mut mismatches = 0;
-    for &byte in &name_matches[..count] {
-        mismatches += usize::from(byte != query[used.trailing_zeros() as usize]);
+    for &ch in &name_matches[..count] {
+        mismatches += usize::from(ch != query[used.trailing_zeros() as usize]);
         used &= used - 1;
     }
 
     // Preserve strsim's integer division and floating-point operation order.
     let matches = count as f64;
-    let jaro = (matches / name.len() as f64
+    let jaro = (matches / name_len as f64
         + matches / query.len() as f64
         + (count - mismatches / 2) as f64 / matches)
         / 3.0;
     if jaro > 0.7 {
         let prefix = name
-            .iter()
-            .zip(query)
+            .zip(query.iter().copied())
             .take(4)
             .take_while(|(a, b)| a == b)
             .count();
@@ -110,6 +137,31 @@ mod tests {
         }
         compare("文件.rs", "file.rs");
         compare("cafe", "café");
+    }
+
+    #[test]
+    fn unicode_positions_count_scalars() {
+        // Shared UTF-8 bytes do not match. Combining marks are separate
+        // positions, including those introduced by lowercasing.
+        for (name, query) in [
+            ("é", "ê"),
+            ("請求書🦀abc", "求書請🦀abc"),
+            ("a🦀é界xx", "a🦀é界xy"),
+            ("e\u{301}.txt", "é.txt"),
+            ("文🦀🦀a文", "🦀a文🦀文"),
+        ] {
+            compare(name, query);
+            compare(query, name);
+        }
+        for len in [1, 63, 64, 65, 127, 128, 129] {
+            let query = "界".repeat(len - 1) + "🦀";
+            compare(&query, &query);
+            compare(
+                &("é".repeat(len + 254) + "🦀" + &"x".repeat(257 - len)),
+                &query,
+            );
+        }
+        compare(&"İ".repeat(64).to_lowercase(), &"i\u{307}".repeat(64));
     }
 
     #[test]
