@@ -63,11 +63,11 @@ impl Candidate {
 
 /// How a timestamp-based refresh obtained its results.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[must_use = "reused paths may be stale if the filesystem reports unreliable timestamps"]
+#[must_use = "reused paths may be stale if the filesystem reports cached data"]
 pub enum RefreshOutcome {
     /// The walker scanned the entire query.
     FullScan,
-    /// At least one directory was skipped based on its metadata.
+    /// At least one subtree reused rows after checking listings and metadata.
     Reused,
 }
 
@@ -176,17 +176,17 @@ impl Snapshot {
 
     /// Allow reuse of paths based on Unix timestamps for up to `max_age`.
     ///
-    /// **Reused results may be stale.** This assumes changes to directory entries
-    /// and permissions change the reported `ctime` or `mtime` of the affected
-    /// directories.
-    /// Cached metadata, coarse or repeated timestamps, clock resets and changes
-    /// to access rules can hide edits or errors, especially on network, virtual
-    /// or FUSE filesystems. Use [`Self::refresh`] whenever freshness matters.
+    /// **Reused results may be stale.** This trusts directory listings, file
+    /// types, metadata and ignore file reads. Cached filesystem data, changes
+    /// to access rules or edits during a scan can hide changes or errors,
+    /// especially on network, virtual or FUSE filesystems. Use [`Self::refresh`]
+    /// whenever freshness matters.
     ///
     /// The first call scans the whole tree and starts recording timestamps.
     /// New stamps require another scan at least two seconds later before reuse.
     /// This uses elapsed time, independent of the file server's clock. Later
-    /// calls can skip unchanged subtrees and return [`RefreshOutcome::Reused`].
+    /// calls still read directory entries, but can skip matching and rebuilding
+    /// rows for unchanged subtrees and return [`RefreshOutcome::Reused`].
     ///
     /// At the start of each call, `max_age` is measured from the start of the
     /// last full scan. Reusing even one directory never resets that clock.
@@ -194,14 +194,18 @@ impl Snapshot {
     /// reuse within the snapshot, not caching by the filesystem itself.
     /// [`Duration::ZERO`] or [`Self::refresh`] scans in full and drops the records.
     ///
-    /// Before reuse, tracked ignore files are compared byte for byte. When
-    /// ignore rules are enabled, each unchanged directory also gets up to four
-    /// metadata checks for new ignore files and repository markers. New rules,
-    /// unreadable files or more than 1 MiB of tracked rule data force a full scan.
+    /// Before reuse, each directory listing is compared by raw filename and
+    /// type in filesystem order. A mismatch despite equal metadata forces a
+    /// full scan, as do unreadable listings, special files and directories
+    /// containing more than 8 MiB of listing data in total (name length plus
+    /// two bytes per entry, including ignored entries). Larger listings are
+    /// discarded. A change in enumeration order can also cause a full scan.
+    ///
+    /// Tracked ignore files are compared byte for byte. New rules, unreadable
+    /// files or more than 1 MiB of tracked rule data force a full scan.
     /// If settled timestamps match but identity, size, link count, permissions
-    /// or ownership changed, the entire query is rescanned. A rename can still
-    /// leave all these fields unchanged. Changes to tracked ignore rules, root
-    /// replacement and metadata errors also trigger a full scan.
+    /// or ownership changed, the entire query is rescanned. Changes to tracked
+    /// ignore rules, root replacement and metadata errors also trigger a full scan.
     /// Non-Unix platforms, multiple roots, file roots,
     /// followed links, size, date and custom filters always use a full scan.
     ///

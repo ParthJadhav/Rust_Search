@@ -19,6 +19,8 @@ const TICK: Duration = Duration::from_secs(2);
 /// Maximum total rule bytes retained per index. Insufficient space means a
 /// full walk, never a truncated comparison.
 const RULE_BYTES: usize = 1024 * 1024;
+/// Maximum encoded directory entries retained across all subtrees.
+const LISTING_BYTES: usize = 8 * 1024 * 1024;
 const RULE_NAMES: [&str; 4] = [".gitignore", ".ignore", ".jj", ".git"];
 
 /// Compare other fields from the same metadata read as well. A filesystem
@@ -89,6 +91,46 @@ fn stamp(path: &Path, rule: bool) -> io::Result<Option<Stamp>> {
 fn find<'a>(entries: &'a [Entry], path: &Path) -> Option<&'a Entry> {
     let i = entries.binary_search_by(|e| e.path.as_path().cmp(path));
     i.ok().map(|i| &entries[i])
+}
+
+// Unix names cannot contain NUL. Keep the original bytes and a type tag,
+// including ignored entries. A different read order conservatively invalidates
+// the listing. Special files and incomplete reads disable reuse.
+fn listing(path: &Path, limit: usize, token: &CancellationToken) -> Option<Vec<u8>> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut bytes = vec![];
+    for item in fs::read_dir(path).ok()? {
+        if token.is_cancelled() {
+            return None;
+        }
+        let entry = item.ok()?;
+        let name = entry.file_name();
+        if bytes.len() + name.len() + 2 > limit {
+            return None;
+        }
+        let kind = entry.file_type().ok()?;
+        let tag = if kind.is_file() {
+            b'f'
+        } else if kind.is_dir() {
+            b'd'
+        } else if kind.is_symlink() {
+            b'l'
+        } else {
+            return None;
+        };
+        bytes.extend_from_slice(name.as_bytes());
+        bytes.extend_from_slice(&[0, tag]);
+    }
+    Some(bytes)
+}
+
+// A partial scan can combine two individually bounded sets of listings.
+fn fits(dirs: &[Entry], limit: usize) -> bool {
+    dirs.iter()
+        .try_fold(limit, |left, dir| {
+            left.checked_sub(dir.contents.as_ref()?.len())
+        })
+        .is_some()
 }
 
 impl Entry {
@@ -288,6 +330,14 @@ fn compare(
         }
         let current = stamp(&e.path, rule).ok()?;
         if current == e.stamp {
+            if !rule {
+                let saved = e.contents.as_deref()?;
+                // A rename or type change can leave every stamp field intact.
+                // A new ignore rule may also affect otherwise unchanged siblings.
+                if listing(&e.path, saved.len(), token)? != saved {
+                    return None;
+                }
+            }
             // A new rule or repository marker can affect all descendants
             // even when the directory timestamps repeat. Only trust absence.
             for (name, missing) in RULE_NAMES.into_iter().zip(e.missing_rules) {
@@ -335,6 +385,8 @@ fn compare(
 
 /// Records what one scan reads, and skips the directories in `keep`.
 struct Recorder {
+    token: CancellationToken,
+    listing_budget: Mutex<usize>,
     budget: Mutex<usize>,
     rules: bool,
     old: Option<Arc<Index>>,
@@ -351,6 +403,13 @@ impl Recorder {
         }
         let old = self.old.as_deref();
         let mut dir = Entry::new(path.to_owned(), false, old);
+        let limit = *self.listing_budget.lock().unwrap();
+        dir.contents = listing(path, limit, &self.token).and_then(|bytes| {
+            let mut remaining = self.listing_budget.lock().unwrap();
+            *remaining = remaining.checked_sub(bytes.len())?;
+            drop(remaining);
+            Some(Arc::from(bytes))
+        });
         let mut files = vec![];
         if self.rules {
             dir.missing_rules = rules(path, old, &mut files, &self.budget);
@@ -366,6 +425,7 @@ impl Recorder {
 /// Run a scan. Returns its rows and records, and the kept directories it reached.
 fn record<T>(
     q: &SearchBuilder,
+    token: &CancellationToken,
     old: Option<&Arc<Index>>,
     keep: Vec<PathBuf>,
     outside: Index,
@@ -373,6 +433,8 @@ fn record<T>(
     scan: impl Fn(Visit) -> Result<Vec<T>, SearchError>,
 ) -> Result<(Vec<T>, Index, Vec<PathBuf>), SearchError> {
     let recorder = Arc::new(Recorder {
+        token: token.clone(),
+        listing_budget: Mutex::new(LISTING_BYTES),
         budget,
         rules: q.standard || q.git_ignore,
         old: old.cloned(),
@@ -442,24 +504,35 @@ pub fn refresh<T>(
             global: old.global.clone(),
             ..Index::default()
         };
-        match record(q, Some(old), keep, outside, Mutex::new(RULE_BYTES), &scan) {
+        match record(
+            q,
+            token,
+            Some(old),
+            keep,
+            outside,
+            Mutex::new(RULE_BYTES),
+            &scan,
+        ) {
             // A new ignore file can also affect the directories that were kept.
             Ok((new, found, kept)) if !kept.is_empty() && !old.lacks(&found) => {
-                *rows = merge(std::mem::take(rows), new, &kept, path);
-                *index = Some(Arc::new(Index {
-                    full_scan_started: old.full_scan_started,
-                    global: found.global,
-                    rules: old.rules.clone(),
-                    dirs: merge(old.dirs.clone(), found.dirs, &kept, |e| &e.path),
-                }));
-                return Ok(RefreshOutcome::Reused);
+                let dirs = merge(old.dirs.clone(), found.dirs, &kept, |e| &e.path);
+                if fits(&dirs, LISTING_BYTES) {
+                    *rows = merge(std::mem::take(rows), new, &kept, path);
+                    *index = Some(Arc::new(Index {
+                        full_scan_started: old.full_scan_started,
+                        global: found.global,
+                        rules: old.rules.clone(),
+                        dirs,
+                    }));
+                    return Ok(RefreshOutcome::Reused);
+                }
             }
             _ => {}
         }
     }
-    let (new, found, _) = record(q, old.as_ref(), vec![], outside, budget, scan)?;
+    let (new, found, _) = record(q, token, old.as_ref(), vec![], outside, budget, scan)?;
     *rows = new;
-    *index = Some(Arc::new(found));
+    *index = fits(&found.dirs, LISTING_BYTES).then(|| Arc::new(found));
     Ok(RefreshOutcome::FullScan)
 }
 
@@ -478,6 +551,8 @@ mod tests {
             let mut entry = Entry::new(dir.path().to_owned(), false, None);
             entry.missing_rules =
                 rules(dir.path(), None, &mut index.rules, &Mutex::new(RULE_BYTES));
+            entry.contents =
+                listing(&entry.path, LISTING_BYTES, &CancellationToken::default()).map(Arc::from);
             entry.unsettled = None;
             index.dirs.push(entry);
             assert_eq!(index.unchanged(&query, &token).unwrap(), [dir.path()]);
@@ -487,6 +562,31 @@ mod tests {
             index.dirs[0].stamp = stamp(dir.path(), false).unwrap();
             assert!(index.unchanged(&query, &token).is_none(), "{name}");
         }
+    }
+
+    #[test]
+    fn listings_reject_renames_type_changes_and_overflow() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        let token = CancellationToken::default();
+        let q = Search::in_dir(path).standard_filters(false);
+        fs::write(path.join("old"), "").unwrap();
+        let mut dir = Entry::new(path.to_owned(), false, None);
+        dir.unsettled = None;
+        assert!(listing(path, 4, &token).is_none());
+        assert!(!fits(std::slice::from_ref(&dir), 5));
+        dir.contents = listing(path, 5, &token).map(Arc::from);
+        assert!(fits(std::slice::from_ref(&dir), 5));
+        assert!(!fits(&[dir.clone(), dir.clone()], 9));
+
+        fs::rename(path.join("old"), path.join("new")).unwrap();
+        dir.stamp = stamp(path, false).unwrap();
+        assert!(compare(std::slice::from_ref(&dir), false, &q, &token).is_none());
+        fs::remove_file(path.join("new")).unwrap();
+        symlink("missing", path.join("old")).unwrap();
+        dir.stamp = stamp(path, false).unwrap();
+        assert!(compare(&[dir], false, &q, &token).is_none());
     }
 
     #[test]
@@ -524,6 +624,8 @@ mod tests {
         fs::create_dir(&b).unwrap();
         for dir in [root.path().to_owned(), a, b] {
             let mut entry = Entry::new(dir, false, None);
+            entry.contents =
+                listing(&entry.path, LISTING_BYTES, &CancellationToken::default()).map(Arc::from);
             entry.unsettled = None;
             index.dirs.push(entry);
         }
@@ -617,6 +719,7 @@ mod tests {
             .push(Entry::new(root.path().join("."), false, None));
         let mut child = Entry::new(sub.clone(), false, None);
         assert!(child.unsettled.is_some());
+        child.contents = listing(&sub, LISTING_BYTES, &token).map(Arc::from);
         child.unsettled = None;
         cached.dirs.push(child);
 
