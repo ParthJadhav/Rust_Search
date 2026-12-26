@@ -1,4 +1,5 @@
 use crate::{
+    builder::Name,
     filter::{matches_all, FilterType},
     matcher::{relative, Matcher},
     SearchBuilder, SearchError,
@@ -77,7 +78,22 @@ impl Default for Search {
 }
 
 /// Native paths with errors skipped. See [`SearchBuilder::build_paths`].
-pub struct SearchPaths(pub(crate) SearchResults);
+pub struct SearchPaths(SearchResults);
+impl SearchPaths {
+    pub(crate) fn new(query: &SearchBuilder, legacy: bool) -> Self {
+        // Both filenames and stems are single components, even for explicit roots.
+        // Legacy directory predicates can run before the name check.
+        if let Some(Name::Literal(name)) = &query.name {
+            if name.contains(|c| c == '\0' || std::path::is_separator(c))
+                && !(legacy && query.filters.iter().any(is_custom))
+            {
+                return Self(SearchResults(Err(None)));
+            }
+        }
+        Self(SearchResults::new(query, legacy))
+    }
+}
+
 impl Iterator for SearchPaths {
     type Item = PathBuf;
     fn next(&mut self) -> Option<PathBuf> {
@@ -118,6 +134,10 @@ impl Default for SearchResults {
 type Item = Result<DirEntry, SearchError>;
 const CHECK: Duration = Duration::from_millis(20);
 const QUEUE: usize = 256;
+
+const fn is_custom(filter: &FilterType) -> bool {
+    matches!(filter, FilterType::Custom(_))
+}
 
 pub fn walker(q: &SearchBuilder) -> WalkBuilder {
     let mut walker = WalkBuilder::new(&q.root);
@@ -277,7 +297,6 @@ impl Walk {
         let mut matcher = Matcher::new(q)?;
         // Preserve directory-deny predicates in existing 2.x string searches.
         // A rejected directory must not expose descendants to legacy callers.
-        let is_custom = |filter: &FilterType| matches!(filter, FilterType::Custom(_));
         let prune = if legacy && q.filters.iter().any(is_custom) {
             matcher.pruned_directories = true;
             let mut query = q.clone();
