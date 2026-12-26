@@ -11,7 +11,7 @@ Find files by name, path or metadata in a Rust application. Stop at the first ma
 cargo add rust_search
 ```
 
-Rust Search **2.2.1** supports Rust 1.68 with compatible dependency versions. For older toolchains, see the [tested lockfile](https://github.com/ParthJadhav/Rust_Search/blob/2.2.1/ci/msrv/Cargo.lock) and [upgrade notes](https://github.com/ParthJadhav/Rust_Search/blob/2.2.1/CHANGELOG.md).
+Rust Search **2.2.2** supports Rust 1.68 with compatible dependency versions. For older toolchains, see the [tested lockfile](https://github.com/ParthJadhav/Rust_Search/blob/2.2.2/ci/msrv/Cargo.lock) and [upgrade notes](https://github.com/ParthJadhav/Rust_Search/blob/2.2.2/CHANGELOG.md).
 
 ## Find route files
 
