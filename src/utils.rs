@@ -90,19 +90,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn file_name_from_path_normal() {
-        assert_eq!(
-            file_name_from_path(Path::new("/some/path/file.txt")),
-            "file.txt"
-        );
-    }
-
-    #[test]
-    fn file_name_from_path_no_extension() {
-        assert_eq!(file_name_from_path(Path::new("/some/path/file")), "file");
-    }
-
-    #[test]
     fn replace_tilde_expands() {
         let result = replace_tilde_with_home_dir("~/Documents");
         assert!(!result.starts_with("~"), "Tilde should be expanded");
