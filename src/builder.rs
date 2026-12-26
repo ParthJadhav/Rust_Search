@@ -278,6 +278,8 @@ impl SearchBuilder {
     }
 
     /// Stop after any `limit` distinct matches. Errors do not count toward the limit.
+    /// With standard filters off, a serial walk may check later absolute roots
+    /// in batches as needed. Changes to those roots can be observed mid-walk.
     pub const fn limit(mut self, limit: usize) -> Self {
         self.limit = Some(limit);
         self
