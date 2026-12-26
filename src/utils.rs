@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use strsim::jaro_winkler;
 
@@ -77,11 +78,30 @@ pub fn similarity_sort_paths(vector: &mut [PathBuf], input: &str) {
 
 fn similarity_sort_impl<T: AsRef<Path>>(vector: &mut [T], input: &str) {
     let input = input.to_lowercase();
+    // Large searches can return the same filename under many directories.
+    // Limit the cost on unique inputs to about 3% of the names. Cap both
+    // the entry count and key length even for arbitrarily large inputs.
+    let max_names = (vector.len() / 32).min(1024);
+    let mut scores = (vector.len() >= 4096).then(|| HashMap::with_capacity(max_names));
+
     // Jaro-Winkler is a nonnegative finite score. The bit ordering agrees
     // with numeric ordering, so the stable cached-key sort computes it once.
     vector.sort_by_cached_key(|path| {
-        let name = file_name_from_path(path.as_ref()).to_lowercase();
-        Reverse(jaro_winkler(&name, &input).to_bits())
+        let name = file_name_from_path(path.as_ref());
+        let score = || Reverse(jaro_winkler(&name.to_lowercase(), &input).to_bits());
+        let Some(cache) = &mut scores else {
+            return score();
+        };
+        if let Some(&cached) = cache.get(name.as_ref()) {
+            return cached;
+        }
+        let value = score();
+        if cache.len() == max_names || name.len() > 256 {
+            scores = None;
+        } else {
+            cache.insert(name.into_owned(), value);
+        }
+        value
     });
 }
 
