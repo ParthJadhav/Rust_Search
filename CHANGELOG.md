@@ -4,6 +4,7 @@
 
 - With no explicit entry type, size and date filters no longer stop `SearchBuilder::build()` from searching child directories. They check results only, at every depth, so large files in subdirectories and files edited in place inside older directories are now found. Directories are still returned only when they pass every filter. Custom predicates still prune the directories they reject. **Existing callers that combine an untyped `build()` with size or date filters get more results and visit more directories.** To keep a search shallow, set `depth`. To skip specific directories, use `exclude_dirs`, `exclude_glob` or a custom predicate.
 - Size and date filters in searches with more than one thread now check the target when a search root is a link to a file, as single-threaded searches already did. They used to check the link itself on macOS and Linux. **Some results change there for callers that combine a linked file root with these filters.**
+- Searches with many directory exclusions such as `tenant/build` now use an index on trailing path components to prune directories faster.
 
 ## 2.2.1
 
