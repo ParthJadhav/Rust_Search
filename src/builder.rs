@@ -1,10 +1,11 @@
 use crate::{
-    filter::FilterType, utils::replace_tilde_with_home_dir, Search, SearchError, SearchPaths,
-    SearchResults, Walk,
+    filter::FilterType, matcher::Literal, utils::replace_tilde_with_home_dir, Search, SearchError,
+    SearchPaths, SearchResults, Walk,
 };
 use ignore::DirEntry;
 use std::{
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -24,7 +25,7 @@ pub enum SearchTarget {
 #[derive(Clone)]
 pub enum Name {
     Legacy(String),
-    Literal(String),
+    Literal(Arc<Literal>),
     Regex(String),
 }
 
@@ -161,8 +162,9 @@ impl SearchBuilder {
     }
 
     /// Match a literal substring of the filename, including the extension.
+    /// Clones share the compiled matcher for each combination of case and strictness.
     pub fn name_contains(mut self, text: impl Into<String>) -> Self {
-        self.name = Some(Name::Literal(text.into()));
+        self.name = Some(Name::Literal(Literal::shared(text.into())));
         self.strict = false;
         self
     }
@@ -170,10 +172,9 @@ impl SearchBuilder {
     /// Match a literal filename. With an extension filter, match the stem instead.
     /// The stem excludes the whole matched extension: `types` for `types.d.ts`
     /// with [`Self::extensions`] set to `["d.ts"]`.
-    pub fn name_exact(mut self, text: impl Into<String>) -> Self {
-        self.name = Some(Name::Literal(text.into()));
-        self.strict = true;
-        self
+    /// Clones share the compiled matcher for each case mode.
+    pub fn name_exact(self, text: impl Into<String>) -> Self {
+        self.name_contains(text).strict()
     }
 
     /// Match a regular expression against the complete filename, including extension.

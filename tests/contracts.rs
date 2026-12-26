@@ -143,6 +143,24 @@ fn literals_patterns_and_failures() {
 }
 
 #[test]
+fn literal_clones_keep_their_case_and_stem_rules() {
+    let d = tree(&["Σ[1]", "ς[1].d.ts", "xΣ[1]", "other"]);
+    let root = d.path();
+    let contains = Search::in_dir(root).name_contains("ς[1]");
+    let folded = contains.clone().ignore_case();
+    let exact = contains.clone().strict();
+    let folded_exact = folded.clone().strict();
+
+    assert_eq!(paths(&contains, root), ["ς[1].d.ts"]);
+    assert_eq!(paths(&folded, root), ["xΣ[1]", "Σ[1]", "ς[1].d.ts"]);
+    assert!(paths(&exact, root).is_empty());
+    assert_eq!(paths(&folded_exact, root), ["Σ[1]"]);
+    assert_eq!(paths(&exact.extensions(["d.ts"]), root), ["ς[1].d.ts"]);
+    assert_eq!(paths(&folded_exact.name_exact("other"), root), ["other"]);
+    assert_eq!(paths(&contains, root), ["ς[1].d.ts"]);
+}
+
+#[test]
 fn multi_part_extensions_match_the_end_of_the_filename() {
     let d = tree(&[
         ".tar.gz",
