@@ -57,6 +57,7 @@ pub struct Matcher {
     query: SearchBuilder,
     name: Option<Regex>,
     extension: Option<Regex>,
+    sorted_extensions: bool,
     /// One per multi-part extension such as `tar.gz`, capturing the stem.
     endings: Vec<Regex>,
     includes: GlobSet,
@@ -100,10 +101,20 @@ impl Matcher {
                 expression(&pattern, q.insensitive, true, false)
             })
             .collect::<Result<_, _>>()?;
+        // Sort only the matcher's private copy, after compiling patterns in
+        // input order. Short lists are cheaper to scan directly.
+        let mut query = q.clone();
+        let sorted_extensions = extension.is_none() && query.extensions.len() >= 64;
+        if sorted_extensions {
+            query
+                .extensions
+                .sort_unstable_by(|a, b| OsStr::new(a).cmp(OsStr::new(b)));
+        }
         Ok(Self {
-            query: q.clone(),
+            query,
             name,
             extension,
+            sorted_extensions,
             endings,
             includes: globs(&q.includes, q.insensitive)?,
             exclusions: Arc::new(Exclusions::new(q)?),
@@ -147,10 +158,15 @@ impl Matcher {
         }
         let ext = self.extension.is_some() || !q.extensions.is_empty();
         let single = path.extension().map_or(false, |s| {
-            self.extension.as_ref().map_or_else(
-                || q.extensions.iter().any(|e| s == e.as_str()),
-                |re| re.is_match(&s.to_string_lossy()),
-            )
+            if self.sorted_extensions {
+                q.extensions
+                    .binary_search_by(|e| OsStr::new(e).cmp(s))
+                    .is_ok()
+            } else if let Some(re) = &self.extension {
+                re.is_match(&s.to_string_lossy())
+            } else {
+                q.extensions.iter().any(|e| s == e.as_str())
+            }
         });
         let file_name = path.file_name().map(OsStr::to_string_lossy);
         let stems: Vec<&str> = self
