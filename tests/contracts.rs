@@ -472,6 +472,66 @@ fn symlink_cycle_is_visible() {
 
 #[cfg(feature = "fuzzy")]
 #[test]
+fn fresh_filename_ranking_agrees_with_a_full_session() {
+    let d = tree(&[
+        "a-long-directory/report.pdf",
+        "b/REPORT.PDF",
+        "c/report.pdf",
+        "report.pdf",
+        "report.pdf.bak",
+        "other-report.pdf",
+        "請求書.pdf",
+        "資料/請求書.PDF",
+        "résumé.txt",
+        "other/RÉSUMÉ.TXT",
+    ]);
+    let index = Search::in_dir(d.path()).snapshot().unwrap();
+    for query in [
+        "report.pdf",
+        "REPORT.pdf",
+        "請求書.PDF",
+        "résumé.txt",
+        "report.p",
+        "b/report.pdf",
+        "absent.pdf",
+    ] {
+        let all = index.session().top_k(query, usize::MAX);
+        for k in 0..=index.len() + 1 {
+            assert_eq!(
+                index.top_k(query, k),
+                &all[..k.min(all.len())],
+                "{query} k={k}"
+            );
+        }
+    }
+
+    // A non-exact match outside the first page can win on the next edit.
+    let mut session = index.session();
+    session.top_k("report.pdf", 1);
+    let token = rust_search::CancellationToken::default();
+    token.cancel();
+    assert!(matches!(
+        session.top_k_cancellable("report.pdf.b", 1, &token),
+        Err(SearchError::Cancelled)
+    ));
+    assert_eq!(
+        session.top_k("report.pdf.bak", 1),
+        [d.path().join("report.pdf.bak")]
+    );
+}
+
+#[cfg(feature = "fuzzy")]
+#[test]
+fn exact_names_still_need_a_fuzzy_match() {
+    // In a subdirectory the leading combining mark joins the separator.
+    let d = tree(&["sub/\u{301}.txt", "\u{301}.txt.bak"]);
+    let index = Search::in_dir(d.path()).snapshot().unwrap();
+    let query = "\u{301}.txt";
+    assert_eq!(index.top_k(query, 1), index.session().top_k(query, 1));
+}
+
+#[cfg(feature = "fuzzy")]
+#[test]
 fn snapshot_rank_edit_cancel_refresh() {
     use rust_search::CancellationToken;
     let d = tree(&[
