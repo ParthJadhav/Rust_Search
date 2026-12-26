@@ -920,3 +920,83 @@ fn filters_check_the_target_of_a_linked_file_root() {
         }
     }
 }
+
+#[test]
+fn shallow_exact_search_stays_lazy_and_does_not_cache_misses() {
+    let d = tempdir().unwrap();
+    let file = d.path().join("Cargo.toml");
+    let q = Search::in_dir(d.path())
+        .depth(1)
+        .name_exact("Cargo.toml")
+        .threads(1);
+    let mut miss = q.build_paths();
+    assert_eq!(miss.next(), None);
+    let paths = q.build_paths();
+    let strings = q.build();
+    fs::write(&file, "").unwrap();
+    assert_eq!(miss.next(), None);
+    assert_eq!(paths.collect::<Vec<_>>(), std::slice::from_ref(&file));
+    assert_eq!(strings.collect::<Vec<_>>(), [file.to_string_lossy()]);
+    let paths = q.build_paths();
+    fs::remove_file(file).unwrap();
+    assert_eq!(paths.count(), 0);
+}
+
+#[test]
+fn shallow_exact_search_preserves_matching_and_errors() {
+    let d = tree(&["Project.rs", "other/nested", "skip"]);
+    let root = d.path();
+    fs::write(root.join(".ignore"), "skip\n").unwrap();
+    for threads in [1, 2] {
+        let search = Search::in_dir(root).depth(1).threads(threads);
+        let q = |name: &str| search.clone().name_exact(name);
+        for query in [
+            q("Project").extensions(["rs"]),
+            q("Project").ext("rs"),
+            q("project.rs").ignore_case(),
+            q("Project.rs").location(root.join("Project.rs")),
+            q("nested").also_in(root.join("other")),
+            q("nested").depth(2),
+            search.clone().search_input("Project").strict(),
+        ] {
+            assert_eq!(query.build_paths().count(), 1);
+            assert_eq!(query.build().count(), 1);
+        }
+        assert_eq!(q("skip").build_paths().count(), 0);
+        assert_eq!(q("Project.rs").custom_filter(|_| false).build().count(), 0);
+        let missing = q("absent").location(root.join("missing"));
+        assert!(missing.build_results().next().unwrap().is_err());
+        assert!(missing.walk().unwrap().next().unwrap().is_err());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn shallow_exact_search_keeps_lossy_names_and_follows_links_only_when_requested() {
+    use std::{
+        ffi::OsStr,
+        os::unix::{ffi::OsStrExt, fs::symlink},
+    };
+    let d = tree(&["target"]);
+    let raw = d.path().join(OsStr::from_bytes(b"\xff"));
+    fs::write(&raw, "").unwrap();
+    symlink("target", d.path().join("link")).unwrap();
+    symlink("missing", d.path().join("broken")).unwrap();
+    for threads in [1, 2] {
+        let q = Search::in_dir(d.path()).depth(1).threads(threads);
+        assert_eq!(
+            q.clone()
+                .name_exact("\u{fffd}")
+                .build_paths()
+                .next()
+                .as_ref(),
+            Some(&raw)
+        );
+        let absent = q.clone().name_exact("absent").follow_links(true);
+        assert!(absent.build_results().any(|item| item.is_err()));
+        assert!(absent.walk().unwrap().any(|item| item.is_err()));
+        let link = q.name_exact("link");
+        assert_eq!(link.build_paths().count(), 0);
+        assert_eq!(link.follow_links(true).build_paths().count(), 1);
+    }
+}

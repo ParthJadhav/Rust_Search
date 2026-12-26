@@ -1,7 +1,8 @@
 use crate::{
+    builder::Name,
     filter::{matches_all, FilterType},
     matcher::{relative, Matcher},
-    SearchBuilder, SearchError,
+    SearchBuilder, SearchError, SearchTarget,
 };
 use flume::{Receiver, RecvTimeoutError, SendTimeoutError, TrySendError};
 use ignore::{DirEntry, WalkBuilder, WalkState};
@@ -90,14 +91,53 @@ impl Default for SearchPaths {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Output {
+    Strings,
+    Paths,
+    Fallible,
+}
+
+/// The only possible child for a whole-filename search. Leave explicit file
+/// roots and lossy names to the walker. A replacement character can match
+/// several different native names.
+fn exact_child(q: &SearchBuilder) -> Option<PathBuf> {
+    let Some(Name::Literal(name)) = &q.name else {
+        return None;
+    };
+    // Windows can reinterpret even a single path component (e.g. device names).
+    if !cfg!(unix)
+        || q.depth != Some(1)
+        || q.target != Some(SearchTarget::Files)
+        || !q.extra.is_empty()
+        || !q.root.is_absolute()
+        || !q.strict
+        || q.insensitive
+        || q.legacy_ext.is_some()
+        || !q.extensions.is_empty()
+        || name.contains(['\0', '\u{fffd}', '/', '\\', ':'])
+        || matches!(name.as_str(), "" | "." | "..")
+        || q.root.file_name() == Some(name.as_str().as_ref())
+    {
+        return None;
+    }
+    Some(q.root.join(name))
+}
+
+// A hit still needs normal ignore, link and filter handling. Other errors
+// (e.g. permission denied) needn't prevent listing the parent directory.
+fn missing(path: &Path) -> bool {
+    matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
 /// Native paths and errors. See [`SearchBuilder::build_results`].
 pub struct SearchResults(Result<Walk, Option<SearchError>>);
 impl SearchResults {
-    pub(crate) fn new(query: &SearchBuilder, legacy: bool) -> Self {
+    pub(crate) fn new(query: &SearchBuilder, output: Output) -> Self {
         // In the same-runner benchmark, both ignore and this crate slowed
         // down substantially with concurrent allocation on musl.
         let default_threads = usize::from(cfg!(all(target_os = "linux", target_env = "musl")));
-        Self(Walk::new(query, query.threads.unwrap_or(default_threads), legacy).map_err(Some))
+        Self(Walk::new(query, query.threads.unwrap_or(default_threads), output).map_err(Some))
     }
 }
 impl Iterator for SearchResults {
@@ -135,6 +175,7 @@ pub fn walker(q: &SearchBuilder) -> WalkBuilder {
 }
 
 struct Serial {
+    probe: Option<PathBuf>,
     iter: ignore::Walk,
     matcher: Matcher,
     pending: Option<DirEntry>,
@@ -142,6 +183,9 @@ struct Serial {
 
 impl Serial {
     fn read(&mut self, stop: &CancellationToken) -> Option<Item> {
+        if self.probe.take().as_deref().map_or(false, missing) {
+            return None;
+        }
         while !stop.is_cancelled() {
             let entry = if let Some(entry) = self.pending.take() {
                 entry
@@ -168,6 +212,7 @@ impl Serial {
 
 fn parallel(
     walker: WalkBuilder,
+    probe: Option<PathBuf>,
     matcher: Matcher,
     stop: Stop,
 ) -> Result<Receiver<Item>, SearchError> {
@@ -191,6 +236,15 @@ fn parallel(
                 }
             };
             let run = || {
+                if let Some(path) = &probe {
+                    if stop.requested() {
+                        return;
+                    }
+                    // The iterator may have been dropped during a slow lookup.
+                    if missing(path) || stop.requested() {
+                        return;
+                    }
+                }
                 walker.build_parallel().run(|| {
                     Box::new(|result| {
                         // Check before matching, including on walks with zero hits.
@@ -240,15 +294,15 @@ impl Walk {
     pub(crate) fn new(
         q: &SearchBuilder,
         threads: usize,
-        legacy: bool,
+        output: Output,
     ) -> Result<Self, SearchError> {
-        Self::with_token(q, threads, legacy, CancellationToken::default())
+        Self::with_token(q, threads, output, CancellationToken::default())
     }
 
     pub(crate) fn with_token(
         q: &SearchBuilder,
         threads: usize,
-        legacy: bool,
+        output: Output,
         caller: CancellationToken,
     ) -> Result<Self, SearchError> {
         if caller.is_cancelled() {
@@ -278,6 +332,7 @@ impl Walk {
         // Preserve directory-deny predicates in existing 2.x string searches.
         // A rejected directory must not expose descendants to legacy callers.
         let is_custom = |filter: &FilterType| matches!(filter, FilterType::Custom(_));
+        let legacy = output == Output::Strings && q.target.is_none();
         let prune = if legacy && q.filters.iter().any(is_custom) {
             matcher.pruned_directories = true;
             let mut query = q.clone();
@@ -292,6 +347,12 @@ impl Walk {
         let source = if q.limit == Some(0) {
             None
         } else {
+            // Fallible walks must still report errors from unrelated entries.
+            let probe = if output == Output::Fallible {
+                None
+            } else {
+                exact_child(q)
+            };
             let mut builder = walker(q);
             if prune.is_some() || !q.excludes.is_empty() || !q.excluded_dirs.is_empty() {
                 let exclusions = Arc::clone(&matcher.exclusions);
@@ -315,13 +376,19 @@ impl Walk {
             }
             if threads == 1 {
                 Some(Source::Serial(Box::new(Serial {
+                    probe,
                     iter: builder.build(),
                     matcher,
                     pending: None,
                 })))
             } else {
                 builder.threads(threads);
-                Some(Source::Parallel(parallel(builder, matcher, stop.clone())?))
+                Some(Source::Parallel(parallel(
+                    builder,
+                    probe,
+                    matcher,
+                    stop.clone(),
+                )?))
             }
         };
         Ok(Self {
