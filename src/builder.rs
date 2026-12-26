@@ -53,6 +53,7 @@ pub struct SearchBuilder {
     pub(crate) recent: Option<Duration>,
     pub(crate) hidden: bool,
     pub(crate) git_ignore: bool,
+    pub(crate) ignore_files: bool,
     pub(crate) standard: bool,
     pub(crate) follow: bool,
     pub(crate) same_fs: bool,
@@ -81,6 +82,7 @@ impl Default for SearchBuilder {
             recent: None,
             hidden: false,
             git_ignore: true,
+            ignore_files: true,
             standard: true,
             follow: false,
             same_fs: false,
@@ -316,9 +318,24 @@ impl SearchBuilder {
         self
     }
 
-    /// Toggle local `.gitignore` files. Other ignore sources remain active.
+    /// Toggle local `.gitignore` files without changing other ignore sources.
     pub const fn git_ignore(mut self, enabled: bool) -> Self {
         self.git_ignore = enabled;
+        self
+    }
+
+    /// Skip hidden entries and use only `.ignore` files at or below each root.
+    /// This skips rules above the roots, `.gitignore`, repository excludes and
+    /// global Git rules. Files ignored by Git can appear in results.
+    ///
+    /// This resets earlier hidden and ignore settings. Call [`Self::hidden`]
+    /// afterwards to include hidden entries, or [`Self::standard_filters`]
+    /// to replace this policy.
+    pub const fn local_ignore_only(mut self) -> Self {
+        self.standard = false;
+        self.hidden = false;
+        self.git_ignore = false;
+        self.ignore_files = true;
         self
     }
 
@@ -328,6 +345,7 @@ impl SearchBuilder {
         self.standard = enabled;
         self.hidden = !enabled;
         self.git_ignore = enabled;
+        self.ignore_files = enabled;
         self
     }
 

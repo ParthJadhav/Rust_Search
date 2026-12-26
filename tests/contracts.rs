@@ -297,6 +297,57 @@ fn why_is_a_file_missing() {
 }
 
 #[test]
+fn local_ignore_only_scopes_rules_to_the_search_root() {
+    let d = tree(&[
+        "src/.git/info/exclude",
+        "src/.hidden.rs",
+        "src/excluded.rs",
+        "src/git.rs",
+        "src/local.rs",
+        "src/parent.rs",
+        "src/sub/nested.rs",
+        "src/visible.rs",
+    ]);
+    let root = &d.path().join("src");
+    fs::write(d.path().join(".ignore"), "parent.rs\n").unwrap();
+    fs::write(root.join(".git/info/exclude"), "excluded.rs\n").unwrap();
+    fs::write(root.join(".gitignore"), "git.rs\n").unwrap();
+    fs::write(root.join(".ignore"), "local.rs\n").unwrap();
+    fs::write(root.join("sub/.ignore"), "nested.rs\n").unwrap();
+
+    let q = Search::in_dir(root).extensions(["rs"]);
+    assert_eq!(paths(&q, root), ["visible.rs"]);
+    let local = q.hidden().local_ignore_only();
+    assert_eq!(
+        paths(&local, root),
+        ["excluded.rs", "git.rs", "parent.rs", "visible.rs"]
+    );
+    for name in ["local.rs", "sub/nested.rs", ".hidden.rs"] {
+        assert_eq!(
+            local.explain(name).unwrap(),
+            Explanation::Ignored(name.into())
+        );
+    }
+    for name in ["excluded.rs", "git.rs", "parent.rs"] {
+        assert_eq!(local.explain(name).unwrap(), Explanation::Match);
+    }
+    assert_eq!(
+        paths(&local.clone().hidden().git_ignore(true), root),
+        [".hidden.rs", "excluded.rs", "parent.rs", "visible.rs"]
+    );
+    assert_eq!(
+        paths(&local.clone().standard_filters(true), root),
+        ["visible.rs"]
+    );
+    let unfiltered = local.standard_filters(false);
+    assert_eq!(paths(&unfiltered, root).len(), 7);
+    assert_eq!(
+        paths(&unfiltered.local_ignore_only(), root),
+        ["excluded.rs", "git.rs", "parent.rs", "visible.rs"]
+    );
+}
+
+#[test]
 fn explain_does_not_blame_ignore_rules_for_different_case() {
     let d = tree(&["README.md", "src/lib.rs"]);
     let root = d.path();
