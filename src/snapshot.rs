@@ -153,6 +153,15 @@ impl Snapshot {
     /// use shorter relative text, then ascending native path. Empty input
     /// returns the first `k` paths in native order.
     pub fn top_k(&self, query: &str, k: usize) -> Vec<&Path> {
+        // A session allocates matcher scratch space even before the first score.
+        if query.is_empty() || k == 0 || self.is_empty() {
+            return self
+                .rows
+                .iter()
+                .take(k)
+                .map(|row| row.path.as_ref())
+                .collect();
+        }
         self.session().top_k(query, k)
     }
 

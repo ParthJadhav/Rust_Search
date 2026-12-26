@@ -472,6 +472,21 @@ fn symlink_cycle_is_visible() {
 
 #[cfg(feature = "fuzzy")]
 #[test]
+fn snapshot_top_k_without_ranking() {
+    let dir = tree(&["z.rs", "a.rs"]);
+    let snapshot = Search::in_dir(dir.path()).snapshot().unwrap();
+    let paths = ["a.rs", "z.rs"].map(|name| dir.path().join(name));
+    assert_eq!(snapshot.top_k("", 1), paths[..1]);
+    assert_eq!(snapshot.top_k("", usize::MAX), paths);
+    assert!(snapshot.top_k("rs", 0).is_empty());
+
+    let empty = tempdir().unwrap();
+    let snapshot = Search::in_dir(empty.path()).snapshot().unwrap();
+    assert!(snapshot.top_k("rs", usize::MAX).is_empty());
+}
+
+#[cfg(feature = "fuzzy")]
+#[test]
 fn snapshot_rank_edit_cancel_refresh() {
     use rust_search::CancellationToken;
     let d = tree(&[
