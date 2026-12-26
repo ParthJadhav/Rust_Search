@@ -472,6 +472,27 @@ fn symlink_cycle_is_visible() {
 
 #[cfg(feature = "fuzzy")]
 #[test]
+fn snapshot_length_check_counts_processed_needle_characters() {
+    let d = tree(&["a", "ab", "abc", "abc.rs", "👩", "東京"]);
+    let root = d.path();
+    let index = Search::in_dir(root).snapshot().unwrap();
+    let mut session = index.session();
+
+    // Each query has more bytes and more scalars than its matching path.
+    assert_eq!(session.top_k("👩‍💻", 1), [root.join("👩")]);
+    assert_eq!(session.top_k("東\u{301}京", 1), [root.join("東京")]);
+
+    // Keep equal-length matches and longer candidates outside the previous top k.
+    assert_eq!(session.top_k("a", 1), [root.join("a")]);
+    let expected = [root.join("abc"), root.join("abc.rs")];
+    assert_eq!(session.top_k("abc", 2), expected);
+    assert!(session.top_k("abc.rs/more", 2).is_empty());
+    assert!(session.top_k("abc.rs/more/", 2).is_empty());
+    assert_eq!(session.top_k("abc", 2), expected);
+}
+
+#[cfg(feature = "fuzzy")]
+#[test]
 fn snapshot_rank_edit_cancel_refresh() {
     use rust_search::CancellationToken;
     let d = tree(&[
