@@ -3,31 +3,57 @@ use crate::{
     matcher::{relative, Matcher},
     SearchBuilder, SearchError,
 };
-use flume::{Receiver, RecvTimeoutError, SendTimeoutError, TrySendError};
+use flume::{Receiver, SendTimeoutError, Sender, TrySendError};
 use ignore::{DirEntry, WalkBuilder, WalkState};
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex, PoisonError, Weak,
     },
     time::Duration,
 };
 
 /// A cloneable, one-way cancellation handle. Create a fresh handle for each query.
 #[derive(Clone, Default, Debug)]
-pub struct CancellationToken(Arc<AtomicBool>);
+pub struct CancellationToken(Arc<Cancellation>);
+
+#[derive(Default, Debug)]
+struct Cancellation {
+    cancelled: AtomicBool,
+    walks: Mutex<Vec<Weak<Sender<Item>>>>,
+}
 
 impl CancellationToken {
     /// Request cooperative cancellation. Active filesystem calls and callbacks
     /// may finish before cancellation is observed.
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Release);
+        self.0.cancelled.store(true, Ordering::Release);
+        let walks =
+            std::mem::take(&mut *self.0.walks.lock().unwrap_or_else(PoisonError::into_inner));
+        for tx in walks.into_iter().filter_map(|walk| walk.upgrade()) {
+            // A full queue already wakes next(), which checks the flag again
+            // after receiving. Never wait for a stalled consumer to make room.
+            let _ = tx.try_send(Err(SearchError::Cancelled));
+        }
     }
     /// Whether cancellation has been requested.
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.0.cancelled.load(Ordering::Acquire)
+    }
+
+    fn register(&self, tx: &Arc<Sender<Item>>) {
+        // Only the producer owns the sender, so EOF still wakes the reader.
+        // Prune completed walks when a token is reused for another scan.
+        let mut walks = self.0.walks.lock().unwrap_or_else(PoisonError::into_inner);
+        // If cancel already drained the list, next() will see the flag
+        // before it can block. Otherwise cancel will see this sender.
+        if self.is_cancelled() {
+            return;
+        }
+        walks.retain(|walk| walk.strong_count() != 0);
+        walks.push(Arc::downgrade(tx));
     }
 }
 
@@ -36,12 +62,12 @@ impl CancellationToken {
 #[derive(Clone)]
 struct Stop {
     caller: CancellationToken,
-    shutdown: CancellationToken,
+    shutdown: Arc<AtomicBool>,
 }
 
 impl Stop {
     fn requested(&self) -> bool {
-        self.shutdown.is_cancelled() || self.caller.is_cancelled()
+        self.shutdown.load(Ordering::Acquire) || self.caller.is_cancelled()
     }
 }
 
@@ -116,7 +142,7 @@ impl Default for SearchResults {
 }
 
 type Item = Result<DirEntry, SearchError>;
-const CHECK: Duration = Duration::from_millis(20);
+const SEND_RETRY: Duration = Duration::from_millis(20);
 const QUEUE: usize = 256;
 
 pub fn walker(q: &SearchBuilder) -> WalkBuilder {
@@ -172,6 +198,8 @@ fn parallel(
     stop: Stop,
 ) -> Result<Receiver<Item>, SearchError> {
     let (tx, rx) = flume::bounded(QUEUE);
+    let tx = Arc::new(tx);
+    stop.caller.register(&tx);
     std::thread::Builder::new()
         .name("rust-search".into())
         .spawn(move || {
@@ -184,7 +212,7 @@ fn parallel(
                     Err(TrySendError::Disconnected(_)) => return WalkState::Quit,
                     Err(TrySendError::Full(value)) => item = value,
                 }
-                match tx.send_timeout(item, CHECK) {
+                match tx.send_timeout(item, SEND_RETRY) {
                     Ok(()) => return WalkState::Continue,
                     Err(SendTimeoutError::Disconnected(_)) => return WalkState::Quit,
                     Err(SendTimeoutError::Timeout(value)) => item = value,
@@ -256,7 +284,7 @@ impl Walk {
         }
         let stop = Stop {
             caller,
-            shutdown: CancellationToken::default(),
+            shutdown: Arc::default(),
         };
         if q.depth.map_or(false, |depth| depth < q.min_depth) {
             return Err(SearchError::InvalidOptions("min_depth exceeds depth"));
@@ -341,7 +369,7 @@ impl Walk {
 
     fn finish(&mut self) {
         if matches!(self.source, Some(Source::Parallel(_))) {
-            self.stop.shutdown.cancel();
+            self.stop.shutdown.store(true, Ordering::Release);
         }
         self.source = None;
     }
@@ -361,12 +389,7 @@ impl Iterator for Walk {
             } else {
                 match source {
                     Source::Serial(w) => w.read(&self.stop.caller),
-                    Source::Parallel(rx) => match rx.try_recv().or_else(|_| rx.recv_timeout(CHECK))
-                    {
-                        Ok(value) => Some(value),
-                        Err(RecvTimeoutError::Timeout) => continue,
-                        Err(RecvTimeoutError::Disconnected) => None,
-                    },
+                    Source::Parallel(rx) => rx.recv().ok(),
                 }
             };
             if self.stop.caller.is_cancelled() {
@@ -405,3 +428,84 @@ impl Iterator for Walk {
     }
 }
 impl std::iter::FusedIterator for Walk {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancellation_wakes_each_parallel_walk_while_filters_are_blocked() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("file"), "").unwrap();
+        let token = CancellationToken::default();
+        let (started, ready) = flume::unbounded();
+        let (release, wait) = flume::bounded::<()>(0);
+        let (done, results) = flume::unbounded();
+        let timeout = Duration::from_secs(5);
+        let query = Search::in_dir(dir.path()).custom_filter(move |_| {
+            started.send(()).unwrap();
+            let _ = wait.recv();
+            true
+        });
+        let mut readers = Vec::new();
+        for _ in 0..2 {
+            let mut walk = Walk::with_token(&query, 2, false, token.clone()).unwrap();
+            let done = done.clone();
+            readers.push(std::thread::spawn(move || {
+                assert!(matches!(walk.next(), Some(Err(SearchError::Cancelled))));
+                assert!(walk.next().is_none());
+                done.send(()).unwrap();
+            }));
+        }
+        ready.recv_timeout(timeout).unwrap();
+        ready.recv_timeout(timeout).unwrap();
+        token.cancel();
+        token.cancel();
+        results.recv_timeout(timeout).unwrap();
+        results.recv_timeout(timeout).unwrap();
+        drop(release);
+        for reader in readers {
+            reader.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_full_queue_does_not_block_cancellation_of_another_walk() {
+        let token = CancellationToken::default();
+        let (full, queued) = flume::bounded(1);
+        let (empty, waiting) = flume::bounded(1);
+        let (full, empty) = (Arc::new(full), Arc::new(empty));
+        token.register(&full);
+        token.register(&empty);
+        full.try_send(Err(SearchError::WorkerPanicked)).unwrap();
+
+        let cancel = std::thread::spawn(move || token.cancel());
+        assert!(matches!(
+            waiting.recv_timeout(Duration::from_secs(5)),
+            Ok(Err(SearchError::Cancelled))
+        ));
+        assert!(matches!(
+            queued.try_recv(),
+            Ok(Err(SearchError::WorkerPanicked))
+        ));
+        cancel.join().unwrap();
+    }
+
+    #[test]
+    fn reusing_a_token_does_not_keep_finished_walks_open() {
+        let token = CancellationToken::default();
+        for _ in 0..10 {
+            let (tx, rx) = flume::bounded(1);
+            let tx = Arc::new(tx);
+            token.register(&tx);
+            assert_eq!(token.0.walks.lock().unwrap().len(), 1);
+            tx.try_send(Err(SearchError::WorkerPanicked)).unwrap();
+            drop(tx);
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(Err(SearchError::WorkerPanicked))
+            ));
+            assert!(rx.is_disconnected());
+        }
+    }
+}
