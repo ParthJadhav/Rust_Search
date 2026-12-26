@@ -2,7 +2,14 @@ use crate::{builder::Name, filter, SearchBuilder, SearchError, SearchTarget};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use ignore::DirEntry;
 use regex::{Regex, RegexBuilder};
-use std::{ffi::OsStr, path::Path, sync::Arc, time::SystemTime};
+use std::{
+    collections::hash_map::DefaultHasher,
+    ffi::OsStr,
+    hash::{Hash, Hasher},
+    path::{Component, Path, PathBuf},
+    sync::Arc,
+    time::SystemTime,
+};
 
 /// Strip exactly the components below the root that produced this entry.
 /// Choosing a root by prefix is ambiguous when roots overlap.
@@ -194,23 +201,126 @@ impl Matcher {
     }
 }
 
+// A common leaf like "build" alone would leave every "tenant/build"
+// rule in the same bucket. Hash native components once per path.
+fn directory_key(path: &Path) -> Option<u64> {
+    let mut parts = path.components().rev();
+    match (parts.next()?, parts.next()?) {
+        (Component::Normal(leaf), Component::Normal(parent)) => {
+            let mut hash = DefaultHasher::new();
+            (leaf, parent).hash(&mut hash);
+            Some(hash.finish())
+        }
+        _ => None,
+    }
+}
+
 pub struct Exclusions {
-    dirs: Vec<std::path::PathBuf>,
+    dirs: Vec<PathBuf>,
+    scoped: Vec<(u64, PathBuf)>,
     patterns: GlobSet,
 }
 impl Exclusions {
     fn new(q: &SearchBuilder) -> Result<Self, SearchError> {
+        let mut dirs = Vec::new();
+        let mut scoped = Vec::new();
+        for dir in &q.excluded_dirs {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            // Scan short lists directly to avoid index setup and lookup costs.
+            if q.excluded_dirs.len() >= 8 {
+                if let Some(key) = directory_key(dir) {
+                    scoped.push((key, dir.clone()));
+                    continue;
+                }
+            }
+            dirs.push(dir.clone());
+        }
+        scoped.sort_unstable_by_key(|(key, _)| *key);
         Ok(Self {
-            dirs: q.excluded_dirs.clone(),
+            dirs,
+            scoped,
             patterns: globs(&q.excludes, q.insensitive)?,
         })
     }
+
+    fn excludes_dir(&self, path: &Path) -> bool {
+        if self.dirs.iter().any(|dir| path.ends_with(dir)) {
+            return true;
+        }
+        if self.scoped.is_empty() {
+            return false;
+        }
+        let Some(key) = directory_key(path) else {
+            return false;
+        };
+        // Check the full suffix even on a hash hit. Different paths can
+        // share their last two components or collide in the index.
+        let first = self.scoped.partition_point(|&(k, _)| k < key);
+        self.scoped[first..]
+            .iter()
+            .take_while(|(k, _)| *k == key)
+            .any(|(_, dir)| path.ends_with(dir))
+    }
+
     pub(crate) fn excludes(&self, path: &Path, relative: &Path, is_dir: bool) -> bool {
-        (is_dir
-            && self
-                .dirs
-                .iter()
-                .any(|d| !d.as_os_str().is_empty() && path.ends_with(d)))
+        (is_dir && self.excludes_dir(path))
             || (!self.patterns.is_empty() && self.patterns.is_match(relative))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indexed_suffixes_agree_with_path_ends_with() {
+        let paths = [
+            "",
+            ".",
+            "..",
+            "build",
+            "a/build",
+            "a//./build/",
+            "a/../build",
+            "./a/build",
+            "../a/build",
+            "x/a/build",
+            "/x/a/build",
+            "y/a/build",
+            r"C:\x\a\build",
+            r"D:\x\a\build",
+            r"\\server\share\a\build",
+            r"\\?\C:\x\a\build",
+        ];
+        for suffix in paths {
+            let q = crate::Search::in_dir(".")
+                .exclude_dirs((0..16).map(|i| format!("unused-{i}/build")))
+                .exclude_dir(suffix);
+            let exclusions = Exclusions::new(&q).unwrap();
+            for path in paths.map(Path::new) {
+                assert_eq!(
+                    exclusions.excludes_dir(path),
+                    !suffix.is_empty() && path.ends_with(suffix),
+                    "{path:?} against {suffix:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn indexed_suffixes_preserve_non_utf8_components() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let q = crate::Search::in_dir(".")
+            .exclude_dirs((0..16).map(|i| format!("unused-{i}/build")))
+            .exclude_dir(OsStr::from_bytes(b"a\xfe/b\xff"));
+        let exclusions = Exclusions::new(&q).unwrap();
+        let matches = |bytes: &[u8]| exclusions.excludes_dir(Path::new(OsStr::from_bytes(bytes)));
+        assert!(matches(b"root/a\xfe/b\xff"));
+        assert!(!matches(b"root/a\xff/b\xff"));
+        assert!(!matches(b"root/a\xfe/b\xfe"));
     }
 }

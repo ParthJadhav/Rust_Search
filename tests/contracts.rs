@@ -920,3 +920,44 @@ fn filters_check_the_target_of_a_linked_file_root() {
         }
     }
 }
+
+#[test]
+fn scoped_directory_exclusions_use_full_paths_and_allow_explicit_roots() {
+    let d = tree(&[
+        "one/a/build/skip",
+        "another/a/build/skip",
+        "two/a/build/keep",
+        "two/b/build/keep",
+        "three/build/skip",
+        "four/build",
+        "other/cache/skip",
+        "logs/skip",
+    ]);
+    let root = d.path();
+    let q = Search::in_dir(root)
+        .standard_filters(false)
+        .ignore_case()
+        .exclude_dirs((0..16).map(|i| format!("unused-{i}/build")))
+        .exclude_dirs([
+            "one/a/build",
+            "another/a/build",
+            "two/A/build",
+            "three/build",
+            "four/build",
+            "cache",
+        ])
+        .exclude_glob("LOGS");
+    assert_eq!(
+        paths(&q, root),
+        ["four/build", "two/a/build/keep", "two/b/build/keep"]
+    );
+    assert_eq!(
+        q.explain("one/a/build/skip").unwrap(),
+        Explanation::Excluded("one/a/build".into())
+    );
+    assert_eq!(q.explain("two/a/build/keep").unwrap(), Explanation::Match);
+    let q = q
+        .location(root.join("three"))
+        .also_in(root.join("one/a/build"));
+    assert_eq!(paths(&q, root), ["one/a/build/skip"]);
+}
