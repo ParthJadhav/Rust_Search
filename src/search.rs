@@ -127,6 +127,7 @@ pub fn walker(q: &SearchBuilder) -> WalkBuilder {
     walker
         .standard_filters(q.standard)
         .hidden(!q.hidden)
+        .ignore(q.ignore_files)
         .git_ignore(q.git_ignore)
         .follow_links(q.follow)
         .same_file_system(q.same_fs)
