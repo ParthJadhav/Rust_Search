@@ -1,6 +1,6 @@
 use crate::{
-    filter::FilterType, utils::replace_tilde_with_home_dir, Search, SearchError, SearchPaths,
-    SearchResults, Walk,
+    filter::FilterType, matcher::Globs, utils::replace_tilde_with_home_dir, Search, SearchError,
+    SearchPaths, SearchResults, Walk,
 };
 use ignore::DirEntry;
 use std::{
@@ -41,8 +41,8 @@ pub struct SearchBuilder {
     pub(crate) strict: bool,
     pub(crate) legacy_ext: Option<String>,
     pub(crate) extensions: Vec<String>,
-    pub(crate) includes: Vec<String>,
-    pub(crate) excludes: Vec<String>,
+    pub(crate) includes: Globs,
+    pub(crate) excludes: Globs,
     pub(crate) insensitive: bool,
     pub(crate) target: Option<SearchTarget>,
     pub(crate) min_depth: usize,
@@ -69,8 +69,8 @@ impl Default for SearchBuilder {
             strict: false,
             legacy_ext: None,
             extensions: vec![],
-            includes: vec![],
-            excludes: vec![],
+            includes: Globs::default(),
+            excludes: Globs::default(),
             insensitive: false,
             target: None,
             min_depth: 0,
