@@ -187,7 +187,7 @@ dependencies = [
 
 [[package]]
 name = "rust_search"
-version = "2.2.1"
+version = "2.2.2"
 dependencies = [
  "flume",
  "globset",

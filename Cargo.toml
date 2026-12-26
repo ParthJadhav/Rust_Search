@@ -1,6 +1,6 @@
 [package]
 name = "rust_search"
-version = "2.2.1"
+version = "2.2.2"
 description = "Search files and directories by name, glob, regex and metadata, with Git ignore rules and optional fuzzy ranking"
 edition = "2021"
 rust-version = "1.68"
