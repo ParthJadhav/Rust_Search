@@ -143,6 +143,31 @@ fn literals_patterns_and_failures() {
 }
 
 #[test]
+fn cloned_extension_filters_keep_their_case_and_literals() {
+    let d = tree(&["one.K", "two.[", "three.TXT", "four"]);
+    let root = d.path();
+    let sensitive = Search::in_dir(root).extensions([".K", "["]);
+    let folded = sensitive.clone().ignore_case();
+    // Unicode simple case folding equates the Kelvin sign and K.
+    assert_eq!(paths(&folded, root), ["one.K", "two.["]);
+    assert_eq!(paths(&sensitive, root), ["two.["]);
+
+    let legacy = folded.clone().ext("(txt|rs)");
+    assert_eq!(paths(&legacy, root), ["three.TXT"]);
+    assert_eq!(paths(&legacy.extensions(["k"]), root), ["one.K"]);
+    assert_eq!(
+        paths(&folded.clone().extensions(["txt"]), root),
+        ["three.TXT"]
+    );
+    assert_eq!(
+        paths(&folded.clone().extensions([] as [&str; 0]), root).len(),
+        4
+    );
+    assert_eq!(paths(&folded.clone().ext("*"), root).len(), 4);
+    assert_eq!(paths(&folded, root), ["one.K", "two.["]);
+}
+
+#[test]
 fn multi_part_extensions_match_the_end_of_the_filename() {
     let d = tree(&[
         ".tar.gz",
