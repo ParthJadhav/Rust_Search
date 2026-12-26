@@ -16,8 +16,18 @@ use std::{
 /// This reduces collisions, but cannot detect stale metadata.
 const TICK: Duration = Duration::from_secs(2);
 
-/// Device, inode, `ctime` and `mtime`.
-type Stamp = (u64, u64, i64, i64, i64, i64);
+/// Compare other fields from the same metadata read as well. A filesystem
+/// can report a new size, link count or mode while repeating both timestamps.
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+struct Stamp {
+    id: (u64, u64),
+    ctime: (i64, i64),
+    mtime: (i64, i64),
+    size: u64,
+    links: u64,
+    mode: u32,
+    owner: (u32, u32),
+}
 
 #[derive(Clone)]
 struct Entry {
@@ -49,15 +59,19 @@ fn stamp(path: &Path, rule: bool) -> io::Result<Option<Stamp>> {
     };
     match meta {
         // Git updates its directory all the time. Only its existence matters.
-        Ok(m) if rule && m.is_dir() => Ok(Some((0, 0, 1, 0, 0, 0))),
-        Ok(m) => Ok(Some((
-            m.dev(),
-            m.ino(),
-            m.ctime(),
-            m.ctime_nsec(),
-            m.mtime(),
-            m.mtime_nsec(),
-        ))),
+        Ok(m) if rule && m.is_dir() => Ok(Some(Stamp {
+            ctime: (1, 0),
+            ..Stamp::default()
+        })),
+        Ok(m) => Ok(Some(Stamp {
+            id: (m.dev(), m.ino()),
+            ctime: (m.ctime(), m.ctime_nsec()),
+            mtime: (m.mtime(), m.mtime_nsec()),
+            size: m.size(),
+            links: m.nlink(),
+            mode: m.mode(),
+            owner: (m.uid(), m.gid()),
+        })),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
@@ -74,7 +88,7 @@ impl Entry {
         let now = Instant::now();
         // A rule can legitimately be absent. A visited directory cannot.
         // Never settle errors or a filesystem's missing (zero) ctime.
-        let usable = matches!(&result, Ok(s) if s.map_or(rule, |s| s.2 != 0));
+        let usable = matches!(&result, Ok(s) if s.map_or(rule, |s| s.ctime.0 != 0));
         let stamp = result.ok().flatten();
         // No comparison with wall time, even for apparently old stamps.
         let unsettled = old
@@ -196,7 +210,7 @@ impl Index {
     /// if the whole tree has to be read.
     fn unchanged(&self, q: &SearchBuilder, token: &CancellationToken) -> Option<Vec<PathBuf>> {
         let root = self.dirs.first()?;
-        let id = |s: Option<Stamp>| s.map(|s| (s.0, s.1));
+        let id = |s: Option<Stamp>| s.map(|s| s.id);
         if id(stamp(&root.path, false).ok()?) != id(root.stamp)
             || compare(&self.rules, true, q, token)?.contains(&false)
         {
@@ -220,8 +234,8 @@ impl Index {
     }
 }
 
-/// Which entries still have the recorded stamp. `None` on cancellation or if one
-/// can't be read.
+/// Which entries still have the recorded stamp. Return `None` on cancellation,
+/// unreadable metadata or evidence of unreliable timestamps.
 fn compare(
     entries: &[Entry],
     rule: bool,
@@ -230,7 +244,21 @@ fn compare(
 ) -> Option<Vec<bool>> {
     let same = |e: &Entry| {
         (!token.is_cancelled()).then_some(())?;
-        Some(e.unsettled.is_none() && stamp(&e.path, rule).ok()? == e.stamp)
+        if e.unsettled.is_some() {
+            return Some(false);
+        }
+        let current = stamp(&e.path, rule).ok()?;
+        if current == e.stamp {
+            return Some(true);
+        }
+        if let (Some(old), Some(new)) = (e.stamp, current) {
+            // Settled timestamps missed a change. They might have hidden
+            // changes in other directories too, so don't reuse any of them.
+            if old.ctime == new.ctime && old.mtime == new.mtime {
+                return None;
+            }
+        }
+        Some(false)
     };
     let run = |part: &[Entry]| part.iter().map(same).collect::<Option<Vec<_>>>();
     // Match the walker, which uses at most 12 threads unless told otherwise.
@@ -382,6 +410,27 @@ pub fn refresh<T>(
 mod tests {
     use super::*;
     use crate::{Search, Walk};
+
+    #[test]
+    fn conflicting_metadata_invalidates_even_unchanged_siblings() {
+        let root = tempfile::tempdir().unwrap();
+        let query = Search::in_dir(root.path()).standard_filters(false);
+        let mut index = Index::default();
+        let a = root.path().join("a");
+        let b = root.path().join("b");
+        fs::create_dir(&a).unwrap();
+        fs::create_dir(&b).unwrap();
+        for dir in [root.path().to_owned(), a, b] {
+            let mut entry = Entry::new(dir, false, None);
+            entry.unsettled = None;
+            index.dirs.push(entry);
+        }
+        let token = CancellationToken::default();
+        assert_eq!(index.unchanged(&query, &token).unwrap(), [root.path()]);
+        // Simulate a changed link count with both timestamps frozen.
+        index.dirs[1].stamp.as_mut().unwrap().links += 1;
+        assert!(index.unchanged(&query, &token).is_none());
+    }
 
     #[test]
     fn relative_gitdir_tracks_both_bases_after_settling() {

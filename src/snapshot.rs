@@ -193,8 +193,11 @@ impl Snapshot {
     /// reuse within the snapshot, not caching by the filesystem itself.
     /// [`Duration::ZERO`] or [`Self::refresh`] scans in full and drops the records.
     ///
-    /// Changes to tracked ignore rules, root replacement and metadata errors
-    /// also trigger a full scan. Non-Unix platforms, multiple roots, file roots,
+    /// If settled timestamps match but identity, size, link count, permissions
+    /// or ownership changed, the entire query is rescanned. A rename can still
+    /// leave all these fields unchanged. Changes to tracked ignore rules, root
+    /// replacement and metadata errors also trigger a full scan.
+    /// Non-Unix platforms, multiple roots, file roots,
     /// followed links, size, date and custom filters always use a full scan.
     ///
     /// # Errors
