@@ -1,10 +1,11 @@
 use crate::{
-    filter::FilterType, utils::replace_tilde_with_home_dir, Search, SearchError, SearchPaths,
-    SearchResults, Walk,
+    filter::FilterType, matcher::LegacyPattern, utils::replace_tilde_with_home_dir, Search,
+    SearchError, SearchPaths, SearchResults, Walk,
 };
 use ignore::DirEntry;
 use std::{
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -23,7 +24,7 @@ pub enum SearchTarget {
 
 #[derive(Clone)]
 pub enum Name {
-    Legacy(String),
+    Legacy(Arc<LegacyPattern>),
     Literal(String),
     Regex(String),
 }
@@ -39,7 +40,7 @@ pub struct SearchBuilder {
     pub(crate) extra: Vec<PathBuf>,
     pub(crate) name: Option<Name>,
     pub(crate) strict: bool,
-    pub(crate) legacy_ext: Option<String>,
+    pub(crate) legacy_ext: Option<Arc<LegacyPattern>>,
     pub(crate) extensions: Vec<String>,
     pub(crate) includes: Vec<String>,
     pub(crate) excludes: Vec<String>,
@@ -154,9 +155,10 @@ impl SearchBuilder {
     }
 
     /// Legacy regex search. Invalid expressions are treated as literal text.
+    /// Clones share the compiled expression for each combination of case and strictness.
     /// Prefer [`Self::name_contains`] for user input or [`Self::name_regex`] for validation.
     pub fn search_input(mut self, input: impl Into<String>) -> Self {
-        self.name = Some(Name::Legacy(input.into()));
+        self.name = Some(Name::Legacy(LegacyPattern::shared(input.into())));
         self
     }
 
@@ -187,6 +189,7 @@ impl SearchBuilder {
     /// Legacy extension expression. Supports `(js|ts)`, dotted lists like
     /// `.lnk|.exe`, and `*` or `.*` (any extension or none). Use
     /// [`Self::extensions`] for literal values.
+    /// Clones share the compiled expression for each case mode.
     pub fn ext(mut self, ext: impl Into<String>) -> Self {
         self.extensions.clear();
         let ext = ext.into();
@@ -201,7 +204,8 @@ impl SearchBuilder {
             "*" | ".*" => None,
             _ if dotted_list => Some(ext[1..].replace("|.", "|")),
             _ => Some(strip_dot(ext)),
-        };
+        }
+        .map(LegacyPattern::shared);
         self
     }
 
