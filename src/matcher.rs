@@ -54,7 +54,7 @@ fn expression(
 }
 
 pub struct Matcher {
-    query: SearchBuilder,
+    pub(crate) query: SearchBuilder,
     name: Option<Regex>,
     extension: Option<Regex>,
     /// One per multi-part extension such as `tar.gz`, capturing the stem.

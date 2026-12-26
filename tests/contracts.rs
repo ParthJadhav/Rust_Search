@@ -367,6 +367,62 @@ fn lazy_limit_and_error_accounting() {
 }
 
 #[test]
+fn limited_serial_roots_share_order_errors_and_limit() {
+    let d = tree(&["one", "two", "sub/three"]);
+    let p = |name: &str| d.path().join(name);
+    let q = Search::in_dir(p("one"))
+        .standard_filters(false)
+        .more_locations(vec![
+            p("missing"),
+            p("one"),
+            p("two"),
+            p("sub"),
+            p("unreached"),
+        ])
+        .limit(3);
+    let mut walk = q.walk().unwrap();
+    let token = walk.cancellation_token();
+    assert_eq!(walk.next().unwrap().unwrap().path(), p("one"));
+    assert!(matches!(walk.next(), Some(Err(SearchError::Walk(_)))));
+    assert_eq!(walk.next().unwrap().unwrap().path(), p("two"));
+    assert_eq!(walk.next().unwrap().unwrap().path(), p("sub/three"));
+    assert!(walk.next().is_none());
+    assert!(!token.is_cancelled());
+
+    let mut walk = q.walk().unwrap();
+    assert!(walk.next().unwrap().is_ok());
+    walk.cancellation_token().cancel();
+    assert!(matches!(walk.next(), Some(Err(SearchError::Cancelled))));
+    assert!(walk.next().is_none());
+    assert!(matches!(
+        q.also_in("-").limit(1).walk(),
+        Err(SearchError::InvalidOptions(_))
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn limited_serial_roots_keep_explicit_link_semantics() {
+    use std::os::unix::fs::symlink;
+    let d = tree(&["skip.txt", "real/child.rs"]);
+    let p = |name: &str| d.path().join(name);
+    symlink(p("real/child.rs"), p("link.rs")).unwrap();
+    symlink(p("real"), p("dir")).unwrap();
+    symlink(p("real/child.rs"), p("real/nested.rs")).unwrap();
+    let q = Search::in_dir(p("skip.txt"))
+        .also_in(p("link.rs"))
+        .also_in(p("dir"))
+        .standard_filters(false)
+        .extensions(["rs"])
+        .threads(1)
+        .limit(3);
+    assert_eq!(
+        q.build_paths().collect::<Vec<_>>(),
+        [p("link.rs"), p("dir/child.rs")]
+    );
+}
+
+#[test]
 fn internal_shutdown_does_not_signal_cancellation() {
     let d = tree(&["one", "two", "three"]);
     for threads in [1, 4] {

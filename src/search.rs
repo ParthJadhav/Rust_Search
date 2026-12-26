@@ -120,8 +120,12 @@ const CHECK: Duration = Duration::from_millis(20);
 const QUEUE: usize = 256;
 
 pub fn walker(q: &SearchBuilder) -> WalkBuilder {
-    let mut walker = WalkBuilder::new(&q.root);
-    for root in &q.extra {
+    walker_for(q, &q.root, &q.extra)
+}
+
+fn walker_for(q: &SearchBuilder, first: &Path, extra: &[PathBuf]) -> WalkBuilder {
+    let mut walker = WalkBuilder::new(first);
+    for root in extra {
         walker.add(root);
     }
     walker
@@ -134,21 +138,65 @@ pub fn walker(q: &SearchBuilder) -> WalkBuilder {
     walker
 }
 
+// With link following off, ignore probes every root at build time to
+// recognize explicit links to files. Defer that work only for independent
+// roots. Keep a single walker for shared ignore caches, relative paths,
+// predicates that can mutate later roots, and directory pruning.
+fn initial_walker(q: &SearchBuilder, threads: usize) -> (WalkBuilder, usize) {
+    if threads == 1
+        && q.limit.is_some()
+        && !q.extra.is_empty()
+        && !q.follow
+        && !q.standard
+        && !q.git_ignore
+        && q.excludes.is_empty()
+        && q.excluded_dirs.is_empty()
+        && !q.filters.iter().any(|f| matches!(f, FilterType::Custom(_)))
+        && q.root.is_absolute()
+        && q.extra.iter().all(|p| p.is_absolute())
+    {
+        (walker_for(q, &q.root, &[]), 0)
+    } else {
+        (walker(q), q.extra.len())
+    }
+}
+
 struct Serial {
     iter: ignore::Walk,
+    // Index of the first extra root not yet given to ignore.
+    next_extra: usize,
     matcher: Matcher,
     pending: Option<DirEntry>,
 }
 
 impl Serial {
+    fn next_batch(&mut self) -> Option<()> {
+        let q = &self.matcher.query;
+        let remaining = &q.extra[self.next_extra..];
+        let (first, rest) = remaining.split_first()?;
+        // Double the number of roots covered each time. Even a complete
+        // miss needs only logarithmically many walker constructions.
+        let extra = &rest[..self.next_extra.min(rest.len())];
+        self.iter = walker_for(q, first, extra).build();
+        self.next_extra += 1 + extra.len();
+        Some(())
+    }
+
     fn read(&mut self, stop: &CancellationToken) -> Option<Item> {
         while !stop.is_cancelled() {
             let entry = if let Some(entry) = self.pending.take() {
                 entry
             } else {
-                let entry = match self.iter.next()? {
-                    Ok(e) => e,
-                    Err(e) => return Some(Err(e.into())),
+                let entry = match self.iter.next() {
+                    Some(Ok(e)) => e,
+                    Some(Err(e)) => return Some(Err(e.into())),
+                    None => {
+                        if stop.is_cancelled() {
+                            return None;
+                        }
+                        self.next_batch()?;
+                        continue;
+                    }
                 };
                 if let Some(error) = entry.error().cloned() {
                     self.pending = Some(entry);
@@ -292,7 +340,7 @@ impl Walk {
         let source = if q.limit == Some(0) {
             None
         } else {
-            let mut builder = walker(q);
+            let (mut builder, next_extra) = initial_walker(q, threads);
             if prune.is_some() || !q.excludes.is_empty() || !q.excluded_dirs.is_empty() {
                 let exclusions = Arc::clone(&matcher.exclusions);
                 let stop = stop.clone();
@@ -316,6 +364,7 @@ impl Walk {
             if threads == 1 {
                 Some(Source::Serial(Box::new(Serial {
                     iter: builder.build(),
+                    next_extra,
                     matcher,
                     pending: None,
                 })))
@@ -405,3 +454,32 @@ impl Iterator for Walk {
     }
 }
 impl std::iter::FusedIterator for Walk {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_independent_limited_serial_roots_are_deferred() {
+        let dir = tempfile::tempdir().unwrap();
+        let q = Search::in_dir(dir.path())
+            .also_in(dir.path().join("later"))
+            .standard_filters(false);
+        assert_eq!(initial_walker(&q, 1).1, 1);
+        let q = q.limit(1);
+        assert_eq!(initial_walker(&q, 1).1, 0);
+        assert_eq!(initial_walker(&q, 2).1, 1);
+        for eager in [
+            q.clone().standard_filters(true),
+            q.clone().git_ignore(true),
+            q.clone().location("."),
+            q.clone().more_locations(vec!["relative"]),
+            q.clone().follow_links(true),
+            q.clone().custom_filter(|_| true),
+            q.clone().exclude_dir("vendor"),
+            q.exclude_glob("build"),
+        ] {
+            assert_eq!(initial_walker(&eager, 1).1, 1);
+        }
+    }
+}
