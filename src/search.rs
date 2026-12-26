@@ -12,7 +12,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// A cloneable, one-way cancellation handle. Create a fresh handle for each query.
@@ -169,6 +169,7 @@ impl Serial {
 // This is only a scheduling hint. Keep walking the live tree and consume the
 // hint once, so growth, errors and abandoned walks revert to automatic sizing.
 struct LeafProbe {
+    started: Instant,
     next: Arc<AtomicBool>,
     entries: AtomicUsize,
 }
@@ -197,6 +198,7 @@ impl LeafProbe {
             walker.threads(1);
         }
         Some(Arc::new(Self {
+            started: Instant::now(),
             next: Arc::clone(next),
             entries: AtomicUsize::new(0),
         }))
@@ -206,6 +208,10 @@ impl LeafProbe {
 // Count before matching, since even a large tree can have zero hits. Workers
 // may split a single directory, so merge their bounded counts once on exit.
 const LEAF_LIMIT: usize = 64;
+// Only trade parallelism for startup savings when reaching the root costs
+// less than one idle sleep in ignore 0.4.35. Slow I/O or a busy scheduler
+// conservatively keeps the pool, even if the previous directory was empty.
+const FAST_ROOT: Duration = Duration::from_millis(1);
 struct LeafCount<'a> {
     probe: &'a LeafProbe,
     entries: usize,
@@ -214,9 +220,14 @@ struct LeafCount<'a> {
 impl LeafCount<'_> {
     fn observe(&mut self, entry: &DirEntry) {
         if self.entries <= LEAF_LIMIT {
-            if entry.file_type().map_or(false, |t| t.is_dir()) != (entry.depth() == 0) {
+            let directory = entry.file_type().map_or(false, |t| t.is_dir());
+            if entry.depth() == 0 {
+                if !directory || self.probe.started.elapsed() >= FAST_ROOT {
+                    self.entries = LEAF_LIMIT + 1;
+                }
+            } else if directory {
                 self.entries = LEAF_LIMIT + 1;
-            } else if entry.depth() != 0 {
+            } else {
                 self.entries += 1;
             }
         }
@@ -504,17 +515,40 @@ mod tests {
         q.small_leaf.as_ref().unwrap().load(Ordering::Relaxed)
     }
 
+    // A real walk can miss the time budget on a busy CI runner.
+    fn seed_hint(q: &SearchBuilder) {
+        q.small_leaf
+            .as_ref()
+            .unwrap()
+            .store(true, Ordering::Relaxed);
+    }
+
     #[test]
-    fn only_a_drained_leaf_can_hint_the_next_walk() {
+    fn slow_root_disables_the_hint_even_for_an_empty_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let q = Search::in_dir(dir.path());
+        let mut probe = LeafProbe::start(&q, &mut walker(&q)).unwrap();
+        Arc::get_mut(&mut probe).unwrap().started = Instant::now().checked_sub(FAST_ROOT).unwrap();
+        let root = walker(&q).build().next().unwrap().unwrap();
+        LeafCount {
+            probe: &probe,
+            entries: 0,
+        }
+        .observe(&root);
+        assert!(probe.entries.load(Ordering::Relaxed) > LEAF_LIMIT);
+    }
+
+    #[test]
+    fn dropped_failed_and_growing_walks_consume_the_hint() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a");
         fs::write(&path, "").unwrap();
         let q = Search::in_dir(dir.path());
         assert_eq!(q.build_paths().collect::<Vec<_>>(), [path]);
-        assert!(hinted(&q));
+        seed_hint(&q);
         fs::write(dir.path().join(".ignore"), "a\n").unwrap();
         assert_eq!(q.build_paths().count(), 0);
-        assert!(hinted(&q));
+        seed_hint(&q);
         fs::remove_file(dir.path().join(".ignore")).unwrap();
         let mut stream = q.build_results();
         assert!(stream.next().unwrap().is_ok());
@@ -522,6 +556,7 @@ mod tests {
         assert!(!hinted(&q));
 
         assert_eq!(q.build_paths().count(), 1);
+        seed_hint(&q);
         let child = dir.path().join("child");
         fs::create_dir(&child).unwrap();
         fs::write(child.join("b"), "").unwrap();
@@ -529,7 +564,7 @@ mod tests {
         assert!(!hinted(&q));
         fs::remove_dir_all(child).unwrap();
         assert_eq!(q.build_paths().count(), 1);
-        assert!(hinted(&q));
+        seed_hint(&q);
         let missing = q.clone().location(dir.path().join("missing"));
         assert!(!hinted(&missing));
         dir.close().unwrap();
@@ -545,7 +580,7 @@ mod tests {
             fs::write(dir.path().join(i.to_string()), "").unwrap();
         }
         assert_eq!(q.build_paths().count(), 0);
-        assert!(hinted(&q));
+        seed_hint(&q);
         fs::write(dir.path().join("more"), "").unwrap();
         for _ in 0..2 {
             assert_eq!(q.build_paths().count(), 0);
@@ -557,7 +592,7 @@ mod tests {
     fn explicit_options_leave_automatic_sizing_alone() {
         let dir = tempfile::tempdir().unwrap();
         let q = Search::in_dir(dir.path());
-        assert_eq!(q.build_paths().count(), 0);
+        seed_hint(&q);
         for other in [
             q.clone().threads(0),
             q.clone().threads(1),
