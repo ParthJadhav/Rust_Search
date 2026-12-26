@@ -2,7 +2,12 @@ use crate::{builder::Name, filter, SearchBuilder, SearchError, SearchTarget};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use ignore::DirEntry;
 use regex::{Regex, RegexBuilder};
-use std::{ffi::OsStr, path::Path, sync::Arc, time::SystemTime};
+use std::{
+    ffi::OsStr,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::SystemTime,
+};
 
 /// Strip exactly the components below the root that produced this entry.
 /// Choosing a root by prefix is ambiguous when roots overlap.
@@ -53,10 +58,61 @@ fn expression(
     }
 }
 
+struct ExtensionList {
+    values: Vec<String>,
+    insensitive: Mutex<Option<Arc<Regex>>>,
+}
+
+// Replacing the list also replaces its cache. Clones share both until then.
+#[derive(Clone, Default)]
+pub struct Extensions(Option<Arc<ExtensionList>>);
+
+impl Extensions {
+    pub(crate) fn new(values: Vec<String>) -> Self {
+        Self((!values.is_empty()).then(|| {
+            Arc::new(ExtensionList {
+                values,
+                insensitive: Mutex::default(),
+            })
+        }))
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+
+    fn iter(&self) -> std::slice::Iter<'_, String> {
+        self.0
+            .as_ref()
+            .map_or_else(|| [].iter(), |list| list.values.iter())
+    }
+
+    fn insensitive_regex(&self) -> Result<Option<Arc<Regex>>, SearchError> {
+        let Some(list) = &self.0 else {
+            return Ok(None);
+        };
+        // Serialize compilation only. Matching never takes this lock.
+        let mut cached = list
+            .insensitive
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cached.is_none() {
+            let pattern = list
+                .values
+                .iter()
+                .map(|s| regex::escape(s))
+                .collect::<Vec<_>>()
+                .join("|");
+            *cached = Some(Arc::new(expression(&pattern, true, true, false)?));
+        }
+        Ok(cached.clone())
+    }
+}
+
 pub struct Matcher {
     query: SearchBuilder,
     name: Option<Regex>,
-    extension: Option<Regex>,
+    extension: Option<Arc<Regex>>,
     /// One per multi-part extension such as `tar.gz`, capturing the stem.
     endings: Vec<Regex>,
     includes: GlobSet,
@@ -79,15 +135,9 @@ impl Matcher {
             Some(Name::Regex(s)) => Some(expression(s, q.insensitive, false, false)?),
         };
         let extension = if let Some(s) = &q.legacy_ext {
-            Some(expression(s, q.insensitive, true, true)?)
-        } else if q.insensitive && !q.extensions.is_empty() {
-            let pattern = q
-                .extensions
-                .iter()
-                .map(|s| regex::escape(s))
-                .collect::<Vec<_>>()
-                .join("|");
-            Some(expression(&pattern, true, true, false)?)
+            Some(Arc::new(expression(s, q.insensitive, true, true)?))
+        } else if q.insensitive {
+            q.extensions.insensitive_regex()?
         } else {
             None
         };
@@ -212,5 +262,22 @@ impl Exclusions {
                 .iter()
                 .any(|d| !d.as_os_str().is_empty() && path.ends_with(d)))
             || (!self.patterns.is_empty() && self.patterns.is_match(relative))
+    }
+}
+
+#[cfg(test)]
+mod extension_tests {
+    use super::{Arc, Matcher, SearchBuilder};
+
+    #[test]
+    fn clones_share_the_compiled_extension_regex() {
+        let query = SearchBuilder::default()
+            .ignore_case()
+            .extensions(["rs", "toml"]);
+        let other = query.clone();
+        let compile = |q: SearchBuilder| Matcher::new(&q).unwrap().extension.unwrap();
+        let worker = std::thread::spawn(move || compile(other));
+        let first = compile(query);
+        assert!(Arc::ptr_eq(&first, &worker.join().unwrap()));
     }
 }
