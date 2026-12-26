@@ -120,6 +120,16 @@ fn rules(dir: &Path, old: Option<&Index>, out: &mut Vec<Entry>) {
             add(path.join("info/exclude"));
             continue;
         };
+        // Git resolves relative gitdir paths from the .git file's directory.
+        // The ignore walker resolves them from cwd. Invalidate on either
+        // dependency and let the full walker decide which rules apply.
+        if git.is_relative() {
+            let local = dir.join(&git);
+            let common = local.join("commondir");
+            let shared = first_line(&common).map_or_else(|| local.clone(), |line| local.join(line));
+            add(common);
+            add(shared.join("info/exclude"));
+        }
         let common = git.join("commondir");
         // Match ignore's resolution of the first line of commondir.
         let shared = first_line(&common).map_or_else(
@@ -372,6 +382,63 @@ pub fn refresh<T>(
 mod tests {
     use super::*;
     use crate::{Search, Walk};
+
+    #[test]
+    fn relative_gitdir_tracks_both_bases_after_settling() {
+        // Use distinct directories without changing the process-wide cwd.
+        let cwd_git = tempfile::tempdir_in(".").unwrap();
+        let name = cwd_git.path().file_name().unwrap();
+        let worktree = tempfile::tempdir().unwrap();
+        let root = worktree.path();
+        let local_git = root.join(name);
+        fs::write(
+            root.join(".git"),
+            format!("gitdir: {}/tree\n", name.to_str().unwrap()),
+        )
+        .unwrap();
+        fs::write(root.join("visible"), "").unwrap();
+        for git in [local_git.as_path(), cwd_git.path()] {
+            fs::create_dir_all(git.join("tree")).unwrap();
+            fs::write(git.join("tree/commondir"), "..\n").unwrap();
+            fs::create_dir(git.join("info")).unwrap();
+            fs::write(git.join("info/exclude"), "").unwrap();
+        }
+
+        let query = Search::in_dir(root);
+        let token = CancellationToken::default();
+        let mut index = None;
+        let mut rows = vec![];
+        let run = |index: &mut Option<Arc<Index>>, rows: &mut Vec<PathBuf>| {
+            refresh(
+                &query,
+                &token,
+                Duration::from_secs(60),
+                index,
+                rows,
+                PathBuf::as_path,
+                |visit| {
+                    Walk::with_token(&query, 1, false, token.clone(), Some(visit))?
+                        .map(|entry| entry.map(ignore::DirEntry::into_path))
+                        .collect()
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(run(&mut index, &mut rows), RefreshOutcome::FullScan);
+        for git in [local_git.as_path(), cwd_git.path()] {
+            // Simulate settled stamps without sleeping. Replace the rules file
+            // so even a coarse filesystem clock cannot hide the edit.
+            let cached = Arc::get_mut(index.as_mut().unwrap()).unwrap();
+            for entry in cached.rules.iter_mut().chain(&mut cached.dirs) {
+                entry.unsettled = None;
+            }
+            assert_eq!(run(&mut index, &mut rows), RefreshOutcome::Reused);
+            fs::write(git.join("info/new"), "visible\n").unwrap();
+            fs::rename(git.join("info/new"), git.join("info/exclude")).unwrap();
+            assert_eq!(run(&mut index, &mut rows), RefreshOutcome::FullScan);
+            assert_eq!(rows, query.sorted_paths().unwrap());
+        }
+    }
 
     #[test]
     fn partial_refresh_cannot_extend_reuse_of_stale_rows() {
