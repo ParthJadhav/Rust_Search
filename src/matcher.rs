@@ -2,7 +2,12 @@ use crate::{builder::Name, filter, SearchBuilder, SearchError, SearchTarget};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use ignore::DirEntry;
 use regex::{Regex, RegexBuilder};
-use std::{ffi::OsStr, path::Path, sync::Arc, time::SystemTime};
+use std::{
+    ffi::OsStr,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::SystemTime,
+};
 
 /// Strip exactly the components below the root that produced this entry.
 /// Choosing a root by prefix is ambiguous when roots overlap.
@@ -53,10 +58,40 @@ fn expression(
     }
 }
 
+pub struct LegacyPattern {
+    text: String,
+    // Clones can change either flag independently. Extensions are always exact.
+    compiled: Mutex<[[Option<Arc<Regex>>; 2]; 2]>,
+}
+
+impl LegacyPattern {
+    pub(crate) fn shared(text: String) -> Arc<Self> {
+        Arc::new(Self {
+            text,
+            compiled: Mutex::default(),
+        })
+    }
+
+    fn compile(&self, insensitive: bool, exact: bool) -> Result<Arc<Regex>, SearchError> {
+        let mut compiled = self
+            .compiled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let slot = &mut compiled[usize::from(insensitive)][usize::from(exact)];
+        if let Some(re) = slot {
+            return Ok(Arc::clone(re));
+        }
+        let re = Arc::new(expression(&self.text, insensitive, exact, true)?);
+        *slot = Some(Arc::clone(&re));
+        drop(compiled);
+        Ok(re)
+    }
+}
+
 pub struct Matcher {
     query: SearchBuilder,
-    name: Option<Regex>,
-    extension: Option<Regex>,
+    name: Option<Arc<Regex>>,
+    extension: Option<Arc<Regex>>,
     /// One per multi-part extension such as `tar.gz`, capturing the stem.
     endings: Vec<Regex>,
     includes: GlobSet,
@@ -69,17 +104,17 @@ impl Matcher {
     pub(crate) fn new(q: &SearchBuilder) -> Result<Self, SearchError> {
         let name = match &q.name {
             None => None,
-            Some(Name::Literal(s)) => Some(expression(
+            Some(Name::Literal(s)) => Some(Arc::new(expression(
                 &regex::escape(s),
                 q.insensitive,
                 q.strict,
                 false,
-            )?),
-            Some(Name::Legacy(s)) => Some(expression(s, q.insensitive, q.strict, true)?),
-            Some(Name::Regex(s)) => Some(expression(s, q.insensitive, false, false)?),
+            )?)),
+            Some(Name::Legacy(s)) => Some(s.compile(q.insensitive, q.strict)?),
+            Some(Name::Regex(s)) => Some(Arc::new(expression(s, q.insensitive, false, false)?)),
         };
         let extension = if let Some(s) = &q.legacy_ext {
-            Some(expression(s, q.insensitive, true, true)?)
+            Some(s.compile(q.insensitive, true)?)
         } else if q.insensitive && !q.extensions.is_empty() {
             let pattern = q
                 .extensions
@@ -87,7 +122,7 @@ impl Matcher {
                 .map(|s| regex::escape(s))
                 .collect::<Vec<_>>()
                 .join("|");
-            Some(expression(&pattern, true, true, false)?)
+            Some(Arc::new(expression(&pattern, true, true, false)?))
         } else {
             None
         };
@@ -212,5 +247,36 @@ impl Exclusions {
                 .iter()
                 .any(|d| !d.as_os_str().is_empty() && path.ends_with(d)))
             || (!self.patterns.is_empty() && self.patterns.is_match(relative))
+    }
+}
+
+#[cfg(test)]
+mod legacy_tests {
+    use super::{Arc, Matcher, SearchBuilder};
+
+    #[test]
+    fn clones_reuse_legacy_patterns_by_case_and_anchoring() {
+        let query = SearchBuilder::default().search_input("note").ext(".rs|.js");
+        let patterns = |q: &SearchBuilder| {
+            let matcher = Matcher::new(q).unwrap();
+            (matcher.name.unwrap(), matcher.extension.unwrap())
+        };
+        let clone = query.clone();
+        let (name, ext) = patterns(&clone);
+        let (strict, same_ext) = patterns(&query.clone().strict());
+        let (folded, folded_ext) = patterns(&query.clone().ignore_case());
+        let (both, same_folded_ext) = patterns(&query.clone().ignore_case().strict());
+
+        assert!(name.is_match("notebook") && !name.is_match("NOTE"));
+        assert!(!strict.is_match("notebook") && !strict.is_match("NOTE"));
+        assert!(folded.is_match("NOTEBOOK"));
+        assert!(both.is_match("NOTE") && !both.is_match("NOTEBOOK"));
+        assert!(!ext.is_match("RS") && folded_ext.is_match("RS") && !folded_ext.is_match("xrs"));
+        assert!(Arc::ptr_eq(&ext, &same_ext));
+        assert!(Arc::ptr_eq(&folded_ext, &same_folded_ext));
+
+        let (replacement, suffix) = patterns(&query.clone().search_input("[").ext("["));
+        assert!(replacement.is_match("a[b") && suffix.is_match("["));
+        assert!(Arc::ptr_eq(&name, &patterns(&query).0));
     }
 }
