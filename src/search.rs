@@ -1,7 +1,7 @@
 use crate::{
     filter::{matches_all, FilterType},
     matcher::{relative, Matcher},
-    SearchBuilder, SearchError,
+    SearchBuilder, SearchError, SearchTarget,
 };
 use flume::{Receiver, RecvTimeoutError, SendTimeoutError, TrySendError};
 use ignore::{DirEntry, WalkBuilder, WalkState};
@@ -90,14 +90,50 @@ impl Default for SearchPaths {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Output {
+    Fallible,
+    Paths,
+    Strings,
+}
+
+impl Output {
+    fn shallow_files(self, q: &SearchBuilder, threads: usize) -> bool {
+        // A file-only, depth-one walk has no child directories to search.
+        // Only discard those entries when the caller also discards errors:
+        // the parallel walker can attach ignore-file errors to them.
+        // Keep multiple workers for early results, callbacks and metadata I/O.
+        self != Self::Fallible
+            && q.target == Some(SearchTarget::Files)
+            && q.depth == Some(1)
+            && q.extra.is_empty()
+            && q.threads.is_none()
+            && threads == 0
+            && q.limit.is_none()
+            && !q.follow
+            && !q.same_fs
+            // Regex and glob matching can use multiple workers on wide
+            // directories. Keep only plain suffix checks on this path.
+            && q.name.is_none()
+            && q.legacy_ext.is_none()
+            && q.includes.is_empty()
+            && q.excludes.is_empty()
+            && !q.insensitive
+            && !q.extensions.iter().any(|ext| ext.contains('.'))
+            && q.filters.is_empty()
+            && q.max_bytes.is_none()
+            && q.recent.is_none()
+    }
+}
+
 /// Native paths and errors. See [`SearchBuilder::build_results`].
 pub struct SearchResults(Result<Walk, Option<SearchError>>);
 impl SearchResults {
-    pub(crate) fn new(query: &SearchBuilder, legacy: bool) -> Self {
+    pub(crate) fn new(query: &SearchBuilder, output: Output) -> Self {
         // In the same-runner benchmark, both ignore and this crate slowed
         // down substantially with concurrent allocation on musl.
         let default_threads = usize::from(cfg!(all(target_os = "linux", target_env = "musl")));
-        Self(Walk::new(query, query.threads.unwrap_or(default_threads), legacy).map_err(Some))
+        Self(Walk::new(query, query.threads.unwrap_or(default_threads), output).map_err(Some))
     }
 }
 impl Iterator for SearchResults {
@@ -167,28 +203,54 @@ impl Serial {
 }
 
 fn parallel(
-    walker: WalkBuilder,
+    mut walker: WalkBuilder,
     matcher: Matcher,
     stop: Stop,
+    shallow_files: bool,
 ) -> Result<Receiver<Item>, SearchError> {
     let (tx, rx) = flume::bounded(QUEUE);
     std::thread::Builder::new()
         .name("rust-search".into())
         .spawn(move || {
-            let send = |mut item: Item| loop {
-                if stop.requested() {
-                    return WalkState::Quit;
+            let send = {
+                let stop = stop.clone();
+                move |mut item: Item| loop {
+                    if stop.requested() {
+                        return WalkState::Quit;
+                    }
+                    match tx.try_send(item) {
+                        Ok(()) => return WalkState::Continue,
+                        Err(TrySendError::Disconnected(_)) => return WalkState::Quit,
+                        Err(TrySendError::Full(value)) => item = value,
+                    }
+                    match tx.send_timeout(item, CHECK) {
+                        Ok(()) => return WalkState::Continue,
+                        Err(SendTimeoutError::Disconnected(_)) => return WalkState::Quit,
+                        Err(SendTimeoutError::Timeout(value)) => item = value,
+                    }
                 }
-                match tx.try_send(item) {
-                    Ok(()) => return WalkState::Continue,
-                    Err(TrySendError::Disconnected(_)) => return WalkState::Quit,
-                    Err(TrySendError::Full(value)) => item = value,
-                }
-                match tx.send_timeout(item, CHECK) {
-                    Ok(()) => return WalkState::Continue,
-                    Err(SendTimeoutError::Disconnected(_)) => return WalkState::Quit,
-                    Err(SendTimeoutError::Timeout(value)) => item = value,
-                }
+            };
+            let shared;
+            let matcher = if shallow_files {
+                // With one worker, queued files would wait for the entire
+                // directory to be scheduled. Deliver matches here instead.
+                // Explicit roots still go through the normal visitor below.
+                shared = Arc::new(matcher);
+                let matcher = Arc::clone(&shared);
+                let send = send.clone();
+                let stop = stop.clone();
+                walker.filter_entry(move |entry| {
+                    if entry.depth() == 0 {
+                        return true;
+                    }
+                    if !stop.requested() && matches!(matcher.matches(entry), Ok(true)) {
+                        send(Ok(entry.clone()));
+                    }
+                    false
+                });
+                shared.as_ref()
+            } else {
+                &matcher
             };
             let run = || {
                 walker.build_parallel().run(|| {
@@ -240,15 +302,15 @@ impl Walk {
     pub(crate) fn new(
         q: &SearchBuilder,
         threads: usize,
-        legacy: bool,
+        output: Output,
     ) -> Result<Self, SearchError> {
-        Self::with_token(q, threads, legacy, CancellationToken::default())
+        Self::with_token(q, threads, output, CancellationToken::default())
     }
 
     pub(crate) fn with_token(
         q: &SearchBuilder,
         threads: usize,
-        legacy: bool,
+        output: Output,
         caller: CancellationToken,
     ) -> Result<Self, SearchError> {
         if caller.is_cancelled() {
@@ -278,6 +340,7 @@ impl Walk {
         // Preserve directory-deny predicates in existing 2.x string searches.
         // A rejected directory must not expose descendants to legacy callers.
         let is_custom = |filter: &FilterType| matches!(filter, FilterType::Custom(_));
+        let legacy = output == Output::Strings && q.target.is_none();
         let prune = if legacy && q.filters.iter().any(is_custom) {
             matcher.pruned_directories = true;
             let mut query = q.clone();
@@ -293,7 +356,10 @@ impl Walk {
             None
         } else {
             let mut builder = walker(q);
-            if prune.is_some() || !q.excludes.is_empty() || !q.excluded_dirs.is_empty() {
+            let shallow_files = output.shallow_files(q, threads);
+            if !shallow_files
+                && (prune.is_some() || !q.excludes.is_empty() || !q.excluded_dirs.is_empty())
+            {
                 let exclusions = Arc::clone(&matcher.exclusions);
                 let stop = stop.clone();
                 let now = matcher.now;
@@ -320,8 +386,15 @@ impl Walk {
                     pending: None,
                 })))
             } else {
-                builder.threads(threads);
-                Some(Source::Parallel(parallel(builder, matcher, stop.clone())?))
+                // Keep parallel root/link handling and bounded delivery. One
+                // worker can drain the files without waiting for idle peers.
+                builder.threads(if shallow_files { 1 } else { threads });
+                Some(Source::Parallel(parallel(
+                    builder,
+                    matcher,
+                    stop.clone(),
+                    shallow_files,
+                )?))
             }
         };
         Ok(Self {

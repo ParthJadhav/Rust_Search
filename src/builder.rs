@@ -1,6 +1,6 @@
 use crate::{
-    filter::FilterType, utils::replace_tilde_with_home_dir, Search, SearchError, SearchPaths,
-    SearchResults, Walk,
+    filter::FilterType, search::Output, utils::replace_tilde_with_home_dir, Search, SearchError,
+    SearchPaths, SearchResults, Walk,
 };
 use ignore::DirEntry;
 use std::{
@@ -98,7 +98,7 @@ impl SearchBuilder {
     /// # Errors
     /// Returns invalid patterns, invalid depth ranges and worker startup failures.
     pub fn walk(&self) -> Result<Walk, SearchError> {
-        Walk::new(self, self.threads.unwrap_or(1), false)
+        Walk::new(self, self.threads.unwrap_or(1), Output::Fallible)
     }
 
     /// Collect and sort by native path in ascending order.
@@ -122,17 +122,17 @@ impl SearchBuilder {
     /// predicate is not searched. Size and date filters only check results, at
     /// every depth. Use [`Self::walk`] for native entries and result-only predicates.
     pub fn build(&self) -> Search {
-        Search(SearchPaths(SearchResults::new(self, self.target.is_none())))
+        Search(SearchPaths(SearchResults::new(self, Output::Strings)))
     }
 
     /// Stream native paths, skipping errors including invalid query patterns.
     pub fn build_paths(&self) -> SearchPaths {
-        SearchPaths(self.build_results())
+        SearchPaths(SearchResults::new(self, Output::Paths))
     }
 
     /// Stream native paths and errors. Setup failures are the first and only item.
     pub fn build_results(&self) -> SearchResults {
-        SearchResults::new(self, false)
+        SearchResults::new(self, Output::Fallible)
     }
 
     /// Replace the primary root. A leading standalone `~` expands to the home directory.
