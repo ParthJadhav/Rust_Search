@@ -293,7 +293,7 @@ impl Walk {
             None
         } else {
             let mut builder = walker(q);
-            if prune.is_some() || !q.excludes.is_empty() || !q.excluded_dirs.is_empty() {
+            if prune.is_some() || !q.excludes.is_empty() || q.excluded_dirs.is_some() {
                 let exclusions = Arc::clone(&matcher.exclusions);
                 let stop = stop.clone();
                 let now = matcher.now;
