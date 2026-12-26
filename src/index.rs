@@ -19,6 +19,7 @@ const TICK: Duration = Duration::from_secs(2);
 /// Maximum total rule bytes retained per index. Insufficient space means a
 /// full walk, never a truncated comparison.
 const RULE_BYTES: usize = 1024 * 1024;
+const RULE_NAMES: [&str; 4] = [".gitignore", ".ignore", ".jj", ".git"];
 
 /// Compare other fields from the same metadata read as well. A filesystem
 /// can report a new size, link count or mode while repeating both timestamps.
@@ -39,6 +40,8 @@ struct Entry {
     /// `None` for a missing or unreadable path.
     stamp: Option<Stamp>,
     contents: Option<Arc<[u8]>>,
+    /// Previously absent rules have no file record to compare.
+    missing_rules: [bool; RULE_NAMES.len()],
     /// When this stamp was first seen, until a later read finds it unchanged
     /// after [`TICK`]. Measured by the local monotonic clock.
     unsettled: Option<Instant>,
@@ -108,6 +111,7 @@ impl Entry {
             path,
             stamp,
             contents: None,
+            missing_rules: [false; RULE_NAMES.len()],
             unsettled,
         }
     }
@@ -128,8 +132,13 @@ fn first_line(bytes: Option<&[u8]>) -> Option<String> {
     bytes?.lines().next()?.ok()
 }
 
-/// Record the files in `dir` that can change what the walker ignores.
-fn rules(dir: &Path, old: Option<&Index>, out: &mut Vec<Entry>, budget: &Mutex<usize>) {
+/// Record existing rule files and return which names were absent.
+fn rules(
+    dir: &Path,
+    old: Option<&Index>,
+    out: &mut Vec<Entry>,
+    budget: &Mutex<usize>,
+) -> [bool; RULE_NAMES.len()] {
     let mut add = |path| {
         let mut entry = Entry::new(path, true, old);
         let contents = entry.stamp.filter(|s| s.mode != 0).and_then(|s| {
@@ -143,11 +152,15 @@ fn rules(dir: &Path, old: Option<&Index>, out: &mut Vec<Entry>, budget: &Mutex<u
         out.push(entry);
         contents
     };
-    for name in [".gitignore", ".ignore", ".jj", ".git"] {
+    let mut missing = [false; RULE_NAMES.len()];
+    for (i, name) in RULE_NAMES.into_iter().enumerate() {
         let path = dir.join(name);
         // Keep dangling links and unreadable files, whose target may appear.
         let bytes = match path.symlink_metadata() {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                missing[i] = true;
+                continue;
+            }
             _ => add(path.clone()),
         };
         if name != ".git" {
@@ -184,6 +197,7 @@ fn rules(dir: &Path, old: Option<&Index>, out: &mut Vec<Entry>, budget: &Mutex<u
         );
         add(shared.join("info/exclude"));
     }
+    missing
 }
 
 /// Directory dates can't answer size, date and custom filters. Links lead to
@@ -274,6 +288,16 @@ fn compare(
         }
         let current = stamp(&e.path, rule).ok()?;
         if current == e.stamp {
+            // A new rule or repository marker can affect all descendants
+            // even when the directory timestamps repeat. Only trust absence.
+            for (name, missing) in RULE_NAMES.into_iter().zip(e.missing_rules) {
+                if missing {
+                    match e.path.join(name).symlink_metadata() {
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                        _ => return None,
+                    }
+                }
+            }
             if rule && current.map_or(false, |s| s.mode != 0) {
                 let saved = e.contents.as_deref()?;
                 return Some(read_rule(&e.path, saved.len())? == saved);
@@ -326,10 +350,10 @@ impl Recorder {
             return false;
         }
         let old = self.old.as_deref();
-        let dir = Entry::new(path.to_owned(), false, old);
+        let mut dir = Entry::new(path.to_owned(), false, old);
         let mut files = vec![];
         if self.rules {
-            rules(path, old, &mut files, &self.budget);
+            dir.missing_rules = rules(path, old, &mut files, &self.budget);
         }
         let mut found = self.found.lock().unwrap();
         found.0.dirs.push(dir);
@@ -443,6 +467,27 @@ pub fn refresh<T>(
 mod tests {
     use super::*;
     use crate::{Search, Walk};
+
+    #[test]
+    fn new_rules_force_rescan_even_with_unchanged_directory_metadata() {
+        for name in RULE_NAMES {
+            let dir = tempfile::tempdir().unwrap();
+            let query = Search::in_dir(dir.path());
+            let token = CancellationToken::default();
+            let mut index = Index::default();
+            let mut entry = Entry::new(dir.path().to_owned(), false, None);
+            entry.missing_rules =
+                rules(dir.path(), None, &mut index.rules, &Mutex::new(RULE_BYTES));
+            entry.unsettled = None;
+            index.dirs.push(entry);
+            assert_eq!(index.unchanged(&query, &token).unwrap(), [dir.path()]);
+
+            fs::write(dir.path().join(name), "hidden\n").unwrap();
+            // Simulate identical metadata before and after creation.
+            index.dirs[0].stamp = stamp(dir.path(), false).unwrap();
+            assert!(index.unchanged(&query, &token).is_none(), "{name}");
+        }
+    }
 
     #[test]
     fn settled_rule_checks_bytes_and_never_trusts_a_prefix() {

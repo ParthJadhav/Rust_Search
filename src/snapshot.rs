@@ -176,9 +176,9 @@ impl Snapshot {
 
     /// Allow reuse of paths based on Unix timestamps for up to `max_age`.
     ///
-    /// **Reused results may be stale.** This assumes changes to directory entries,
-    /// permissions and the presence of ignore files change the reported `ctime`
-    /// or `mtime` of the affected directories.
+    /// **Reused results may be stale.** This assumes changes to directory entries
+    /// and permissions change the reported `ctime` or `mtime` of the affected
+    /// directories.
     /// Cached metadata, coarse or repeated timestamps, clock resets and changes
     /// to access rules can hide edits or errors, especially on network, virtual
     /// or FUSE filesystems. Use [`Self::refresh`] whenever freshness matters.
@@ -194,8 +194,10 @@ impl Snapshot {
     /// reuse within the snapshot, not caching by the filesystem itself.
     /// [`Duration::ZERO`] or [`Self::refresh`] scans in full and drops the records.
     ///
-    /// Before reuse, tracked ignore files are compared byte for byte. Unreadable
-    /// files or more than 1 MiB of tracked rule data force a full scan.
+    /// Before reuse, tracked ignore files are compared byte for byte. When
+    /// ignore rules are enabled, each unchanged directory also gets up to four
+    /// metadata checks for new ignore files and repository markers. New rules,
+    /// unreadable files or more than 1 MiB of tracked rule data force a full scan.
     /// If settled timestamps match but identity, size, link count, permissions
     /// or ownership changed, the entire query is rescanned. A rename can still
     /// leave all these fields unchanged. Changes to tracked ignore rules, root
