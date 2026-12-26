@@ -779,6 +779,37 @@ fn snapshot_keeps_sibling_root_reached_through_parent_dir_separate() {
 }
 
 #[test]
+fn file_globs_filter_before_callbacks_and_still_prune_directories() {
+    let dir = tree(&[
+        "src/keep.rs",
+        "src/other.rs",
+        "src/keep-secret.rs",
+        "generated/keep.rs",
+    ]);
+    let root = dir.path();
+    let query = Search::in_dir(root)
+        .also_in(root.join("src/keep-secret.rs"))
+        .glob("**/keep*")
+        .exclude_glob("generated")
+        .exclude_glob("**/keep-secret.rs");
+    let checked = query.clone().custom_filter(|entry| {
+        assert_eq!(entry.file_name(), "keep.rs");
+        true
+    });
+
+    assert_eq!(paths(&checked, root), ["src/keep.rs"]);
+    assert_eq!(
+        query.explain("generated/keep.rs").unwrap(),
+        Explanation::Excluded("generated".into())
+    );
+    // Multiple include alternatives still cannot override an exclusion.
+    assert_eq!(
+        paths(&query.glob("**/*.rs"), root),
+        ["src/keep.rs", "src/other.rs"]
+    );
+}
+
+#[test]
 fn exclusion_globs_apply_to_explicit_file_roots() {
     let dir = tree(&["secret.txt", "also.TXT", "visible.rs", "folder.txt/keep.rs"]);
     let root = dir.path();
