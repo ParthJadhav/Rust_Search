@@ -351,8 +351,8 @@ fn parallel_depth_limit_keeps_files_and_directory_callbacks() {
         .name_contains("report")
         .exclude_dir("other")
         .exclude_glob("pkg/*.txt");
-    let file = root.join("pkg/report.rs");
-    let dir = root.join("pkg/report-cache");
+    let file = root.join("pkg").join("report.rs");
+    let dir = root.join("pkg").join("report-cache");
     assert_eq!(q.build().collect::<Vec<_>>(), [file.to_string_lossy()]);
     assert_eq!(q.build_paths().collect::<Vec<_>>(), [file]);
     assert_eq!(
@@ -385,7 +385,7 @@ fn parallel_depth_limit_preserves_ignore_errors_for_fallible_searches() {
         .threads(2)
         .depth(2)
         .name_contains("report");
-    let file = root.join("pkg/report.rs");
+    let file = root.join("pkg").join("report.rs");
     assert_eq!(q.build().collect::<Vec<_>>(), [file.to_string_lossy()]);
     assert_eq!(q.build_paths().collect::<Vec<_>>(), [file]);
     assert!(q
