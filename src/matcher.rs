@@ -201,37 +201,48 @@ impl Matcher {
     }
 }
 
-// A common leaf like "build" alone would leave every "tenant/build"
-// rule in the same bucket. Hash native components once per path.
-fn directory_key(path: &Path) -> Option<u64> {
-    let mut parts = path.components().rev();
-    match (parts.next()?, parts.next()?) {
-        (Component::Normal(leaf), Component::Normal(parent)) => {
-            let mut hash = DefaultHasher::new();
-            (leaf, parent).hash(&mut hash);
-            Some(hash.finish())
-        }
-        _ => None,
-    }
+// Distinguish project/src/build rules without hashing an arbitrarily long
+// path. A longer suffix still gets checked in full after a key match.
+fn trailing_names(path: &Path) -> impl Iterator<Item = &OsStr> {
+    path.components()
+        .rev()
+        .take(8)
+        .map_while(|part| match part {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        })
 }
 
 pub struct Exclusions {
     dirs: Vec<PathBuf>,
     scoped: Vec<(u64, PathBuf)>,
+    // Entry i indicates whether any key uses i + 1 trailing names.
+    depths: Vec<bool>,
     patterns: GlobSet,
 }
 impl Exclusions {
     fn new(q: &SearchBuilder) -> Result<Self, SearchError> {
         let mut dirs = Vec::new();
         let mut scoped = Vec::new();
+        let mut depths = Vec::new();
         for dir in &q.excluded_dirs {
             if dir.as_os_str().is_empty() {
                 continue;
             }
             // Scan short lists directly to avoid index setup and lookup costs.
             if q.excluded_dirs.len() >= 8 {
-                if let Some(key) = directory_key(dir) {
-                    scoped.push((key, dir.clone()));
+                let mut hash = DefaultHasher::new();
+                let mut depth = 0;
+                for name in trailing_names(dir) {
+                    name.hash(&mut hash);
+                    depth += 1;
+                }
+                if depth >= 2 {
+                    if depth > depths.len() {
+                        depths.resize(depth, false);
+                    }
+                    depths[depth - 1] = true;
+                    scoped.push((hash.finish(), dir.clone()));
                     continue;
                 }
             }
@@ -241,6 +252,7 @@ impl Exclusions {
         Ok(Self {
             dirs,
             scoped,
+            depths,
             patterns: globs(&q.excludes, q.insensitive)?,
         })
     }
@@ -252,11 +264,19 @@ impl Exclusions {
         if self.scoped.is_empty() {
             return false;
         }
-        let Some(key) = directory_key(path) else {
-            return false;
-        };
-        // Check the full suffix even on a hash hit. Different paths can
-        // share their last two components or collide in the index.
+        // Stop at the longest indexed key and only probe lengths in use.
+        let mut hash = DefaultHasher::new();
+        for (&probe, name) in self.depths.iter().zip(trailing_names(path)) {
+            name.hash(&mut hash);
+            if probe && self.matches_key(hash.finish(), path) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn matches_key(&self, key: u64, path: &Path) -> bool {
+        // A shared ending or hash collision is only a candidate.
         let first = self.scoped.partition_point(|&(k, _)| k < key);
         self.scoped[first..]
             .iter()
@@ -287,9 +307,15 @@ mod tests {
             "./a/build",
             "../a/build",
             "x/a/build",
+            "x//./a/./build/",
+            "z/../x/a/build",
+            "z/x/a/build",
+            "x/a/b/c/d/e/f/g/build",
+            "y/a/b/c/d/e/f/g/build",
             "/x/a/build",
             "y/a/build",
             r"C:\x\a\build",
+            r"C:/x/a/build",
             r"D:\x\a\build",
             r"\\server\share\a\build",
             r"\\?\C:\x\a\build",
@@ -309,6 +335,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn scoped_rules_bound_the_work_for_unrelated_deep_paths() {
+        let prefix = "unrelated/".repeat(4096);
+        let q = crate::Search::in_dir(".")
+            .exclude_dirs((0..16).map(|i| format!("{prefix}project-{i}/src/build")))
+            .exclude_dir("other/build")
+            .exclude_dir("root/src/build");
+        let exclusions = Exclusions::new(&q).unwrap();
+        assert_eq!(exclusions.depths.len(), 8);
+        assert!(!exclusions.excludes_dir(Path::new(&format!("{prefix}missing/src/build"))));
+        assert!(exclusions.excludes_dir(Path::new(&format!("{prefix}project-3/src/build"))));
+        assert!(exclusions.excludes_dir(Path::new("dir/other/build")));
+        assert!(exclusions.excludes_dir(Path::new("dir/root/src/build")));
+    }
+
     #[cfg(unix)]
     #[test]
     fn indexed_suffixes_preserve_non_utf8_components() {
@@ -316,11 +357,12 @@ mod tests {
 
         let q = crate::Search::in_dir(".")
             .exclude_dirs((0..16).map(|i| format!("unused-{i}/build")))
-            .exclude_dir(OsStr::from_bytes(b"a\xfe/b\xff"));
+            .exclude_dir(OsStr::from_bytes(b"p\xfd/a\xfe/b\xff"));
         let exclusions = Exclusions::new(&q).unwrap();
         let matches = |bytes: &[u8]| exclusions.excludes_dir(Path::new(OsStr::from_bytes(bytes)));
-        assert!(matches(b"root/a\xfe/b\xff"));
-        assert!(!matches(b"root/a\xff/b\xff"));
-        assert!(!matches(b"root/a\xfe/b\xfe"));
+        assert!(matches(b"root/p\xfd/a\xfe/b\xff"));
+        assert!(!matches(b"root/p\xfe/a\xfe/b\xff"));
+        assert!(!matches(b"root/p\xfd/a\xff/b\xff"));
+        assert!(!matches(b"root/p\xfd/a\xfe/b\xfe"));
     }
 }
