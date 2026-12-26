@@ -4,6 +4,7 @@ use crate::{
 };
 use ignore::DirEntry;
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -121,13 +122,48 @@ impl SearchBuilder {
     /// With no explicit entry type, a child directory rejected by a custom
     /// predicate is not searched. Size and date filters only check results, at
     /// every depth. Use [`Self::walk`] for native entries and result-only predicates.
+    /// Identical roots follow the same rules as [`Self::build_paths`].
     pub fn build(&self) -> Search {
-        Search(SearchPaths(SearchResults::new(self, self.target.is_none())))
+        Search(self.skipping_errors(self.target.is_none()))
     }
 
     /// Stream native paths, skipping errors including invalid query patterns.
+    ///
+    /// Without a limit, custom predicate or metadata filter, each identical
+    /// root spelling (after `~` expansion) is searched once. Repeating a root
+    /// won't pick up later changes or retry a transient I/O error. Use
+    /// [`Self::build_results`] to visit each supplied root and observe errors.
     pub fn build_paths(&self) -> SearchPaths {
-        SearchPaths(self.build_results())
+        self.skipping_errors(false)
+    }
+
+    fn skipping_errors(&self, legacy: bool) -> SearchPaths {
+        let unique = self.distinct_roots();
+        SearchPaths(SearchResults::new(unique.as_ref().unwrap_or(self), legacy))
+    }
+
+    fn distinct_roots(&self) -> Option<Self> {
+        if self.extra.is_empty()
+            || self.limit.is_some()
+            || !self.filters.is_empty()
+            || self.max_bytes.is_some()
+            || self.recent.is_some()
+        {
+            return None;
+        }
+
+        // Path equality ignores some spelling differences. Keep those roots
+        // separate and only copy the query if we find an exact repeat.
+        let mut seen = HashSet::new();
+        seen.insert(self.root.as_os_str());
+        let mut rest = self.extra.iter();
+        let first_repeat = rest.position(|root| !seen.insert(root.as_os_str()))?;
+        let mut query = self.clone();
+        query.extra.truncate(first_repeat);
+        query
+            .extra
+            .extend(rest.filter(|root| seen.insert(root.as_os_str())).cloned());
+        Some(query)
     }
 
     /// Stream native paths and errors. Setup failures are the first and only item.

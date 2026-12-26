@@ -113,6 +113,7 @@ for result in entries {
 - One thread walks lazily. Zero uses the walker's automatic parallelism. Explicit parallel counts range from 2 to 256. Parallel output is unordered and queues at most 256 results, in addition to traversal state and in-flight work.
 - Dropping the iterator signals parallel workers to stop. Active I/O and callbacks may finish. Calling `cancel()` on the handle stops consumption with a cancellation error. It cannot interrupt a blocking system call.
 - Multiple roots deduplicate matching absolute path spellings and use memory proportional to distinct hits. Symlink aliases and hard links can remain separate. Sorting and snapshots collect paths in memory.
+- Without a limit, custom predicate or metadata filter, `build()` and `build_paths()` search each identical root spelling once after `~` expansion. Repeating a root won't retry a transient I/O error or catch later changes. Use `build_results()` to visit every supplied root and see errors.
 - `walk()?` validates the query. Each item can report traversal, ignore-file, metadata or filter errors. Propagate errors with `?` when partial results are unacceptable. Name regexes, literal name filters and fuzzy ranking use lossy text for non-UTF-8 names. Keep the native path for opening files and use a custom predicate for byte-exact matching.
 
 ## Coming from another API
