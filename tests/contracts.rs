@@ -1,3 +1,5 @@
+#[cfg(feature = "fuzzy")]
+use rust_search::RefreshOutcome;
 use rust_search::{
     similarity_sort, Explanation, FileSize, FilterExt, Search, SearchBuilder, SearchError,
 };
@@ -919,4 +921,220 @@ fn filters_check_the_target_of_a_linked_file_root() {
             );
         }
     }
+}
+
+#[cfg(feature = "fuzzy")]
+const MAX_AGE: Duration = Duration::from_secs(60);
+
+/// Check both ordering and ranking against a fresh scan after each edit.
+#[cfg(all(feature = "fuzzy", unix))]
+fn assert_refreshes(q: &SearchBuilder, edits: &[&dyn Fn()]) {
+    let mut kept = q.snapshot().unwrap();
+    assert_eq!(
+        kept.refresh_trusting_timestamps(MAX_AGE).unwrap(),
+        RefreshOutcome::FullScan
+    );
+    for (step, edit) in edits.iter().enumerate() {
+        edit();
+        let fresh = q.snapshot().unwrap();
+        // The first call sees the edit and the second has the new records.
+        for _ in 0..2 {
+            let _ = kept.refresh_trusting_timestamps(MAX_AGE).unwrap();
+            let all = usize::MAX;
+            assert_eq!(kept.top_k("", all), fresh.top_k("", all), "edit {step}");
+            assert_eq!(kept.top_k("rs", 9), fresh.top_k("rs", 9), "edit {step}");
+        }
+    }
+}
+
+#[cfg(all(feature = "fuzzy", unix))]
+#[test]
+fn timestamp_refresh_follows_edits() {
+    use std::os::unix::fs::symlink;
+    let d = tree(&["a.rs", "one/b.rs", "one/deep/er/c.rs", "two/d.rs", "z/e.rs"]);
+    let root = d.path();
+    let at = |name: &str| root.join(name);
+    let edits: [&dyn Fn(); 9] = [
+        &|| {},
+        &|| fs::write(at("one/deep/er/new.rs"), "").unwrap(),
+        &|| fs::remove_file(at("one/b.rs")).unwrap(),
+        &|| fs::rename(at("one/deep"), at("two/moved")).unwrap(),
+        // Same names, exchanged contents.
+        &|| {
+            fs::rename(at("one"), at("swap")).unwrap();
+            fs::rename(at("two"), at("one")).unwrap();
+            fs::rename(at("swap"), at("two")).unwrap();
+        },
+        &|| {
+            fs::rename(at("one/moved"), at("target")).unwrap();
+            symlink(at("target"), at("one/moved")).unwrap();
+        },
+        &|| {
+            fs::remove_dir_all(at("z")).unwrap();
+            fs::write(at("z"), "").unwrap();
+        },
+        &|| fs::rename(at("target"), at(".hidden")).unwrap(),
+        &|| fs::rename(at(".hidden"), at("shown")).unwrap(),
+    ];
+    let q = Search::in_dir(root);
+    for threads in [1, 3] {
+        for q in [
+            q.clone(),
+            q.clone().files_and_directories().depth(2),
+            q.clone().files_and_directories().hidden(),
+            q.clone().glob("**/*.rs").exclude_dir("deep"),
+        ] {
+            assert_refreshes(&q.threads(threads), &edits);
+            for name in ["one", "two", "z", "shown", "a.rs"] {
+                let _ = fs::remove_file(at(name));
+                let _ = fs::remove_dir_all(at(name));
+            }
+            for name in ["a.rs", "one/b.rs", "one/deep/er/c.rs", "two/d.rs", "z/e.rs"] {
+                fs::create_dir_all(at(name).parent().unwrap()).unwrap();
+                fs::write(at(name), "").unwrap();
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "fuzzy", unix))]
+#[test]
+fn timestamp_refresh_follows_ignore_rules() {
+    use std::os::unix::fs::symlink;
+    let names = ["top/a.rs", "top/sub/b.txt", "top/sub/deep/c.log", "rules"];
+    let d = tree(
+        &names
+            .map(|name| format!("repo/{name}"))
+            .each_ref()
+            .map(|s| &s[..]),
+    );
+    let root = d.path().join("repo");
+    let at = |name: &str| root.join(name);
+    let write = |name: &str, text: &str| fs::write(at(name), text).unwrap();
+    let edits: [&dyn Fn(); 13] = [
+        &|| write("top/.ignore", "*.txt\n"),
+        // In place, so the directory itself doesn't change.
+        &|| write("top/.ignore", "*.rs\n"),
+        &|| fs::remove_file(at("top/.ignore")).unwrap(),
+        // Has no effect until the directory is part of a repository.
+        &|| write("top/sub/.gitignore", "*.log\n"),
+        &|| fs::create_dir(at(".git")).unwrap(),
+        &|| {
+            fs::create_dir(at(".git/info")).unwrap();
+            write(".git/info/exclude", "*.txt\n");
+        },
+        &|| write(".git/info/exclude", "a.rs\n"),
+        // A link whose target appears later.
+        &|| symlink(at("later"), at("top/.ignore")).unwrap(),
+        &|| write("later", "deep\n"),
+        // Above the root.
+        &|| write(".ignore", "sub\n"),
+        &|| fs::remove_file(at(".ignore")).unwrap(),
+        // A linked worktree names a directory elsewhere.
+        &|| {
+            fs::rename(at(".git"), at("shared")).unwrap();
+            fs::create_dir(at("shared/tree")).unwrap();
+            write("shared/tree/commondir", "..\n");
+            write(
+                ".git",
+                &format!("gitdir: {}\n", at("shared/tree").display()),
+            );
+        },
+        &|| write("shared/info/exclude", "b.txt\n"),
+    ];
+    assert_refreshes(&Search::in_dir(at("top")), &edits);
+}
+
+#[cfg(all(feature = "fuzzy", unix))]
+#[test]
+fn timestamp_refresh_replaces_roots_and_keeps_rows_on_failure() {
+    use std::os::unix::fs::symlink;
+    let d = tree(&["first/a", "first/sub/b", "second/sub/c"]);
+    let at = |name: &str| d.path().join(name);
+    symlink(at("first"), at("link")).unwrap();
+    let q = Search::in_dir(at("link"));
+    let mut files = q.snapshot().unwrap();
+    assert_eq!(
+        files.refresh_trusting_timestamps(MAX_AGE).unwrap(),
+        RefreshOutcome::FullScan
+    );
+    assert_eq!(files.len(), 2);
+
+    assert_eq!(
+        files.refresh_trusting_timestamps(Duration::ZERO).unwrap(),
+        RefreshOutcome::FullScan
+    );
+    assert_eq!(
+        files.refresh_trusting_timestamps(MAX_AGE).unwrap(),
+        RefreshOutcome::FullScan
+    );
+
+    let token = rust_search::CancellationToken::default();
+    token.cancel();
+    assert!(matches!(
+        files.refresh_trusting_timestamps_cancellable(MAX_AGE, &token),
+        Err(SearchError::Cancelled)
+    ));
+    fs::remove_file(at("link")).unwrap();
+    let missing = q.snapshot().map(|_| ()).unwrap_err().to_string();
+    assert_eq!(
+        files
+            .refresh_trusting_timestamps(MAX_AGE)
+            .unwrap_err()
+            .to_string(),
+        missing
+    );
+    assert_eq!(files.len(), 2);
+
+    symlink(at("second"), at("link")).unwrap();
+    assert_eq!(
+        files.refresh_trusting_timestamps(MAX_AGE).unwrap(),
+        RefreshOutcome::FullScan
+    );
+    assert_eq!(files.top_k("", 5), [at("link/sub/c")]);
+
+    // `refresh` may see a different tree, so it must drop the old records.
+    fs::rename(at("second/sub"), at("away")).unwrap();
+    files.refresh().unwrap();
+    assert!(files.is_empty());
+    fs::rename(at("away"), at("second/sub")).unwrap();
+    assert_eq!(
+        files.refresh_trusting_timestamps(MAX_AGE).unwrap(),
+        RefreshOutcome::FullScan
+    );
+    assert_eq!(files.len(), 1);
+}
+
+/// Directory dates say nothing about these queries, so each is read in full.
+#[cfg(feature = "fuzzy")]
+#[test]
+fn timestamp_refresh_reads_everything_for_other_queries() {
+    let d = tree(&["a", "sub/b"]);
+    let (root, file) = (d.path(), d.path().join("sub/b"));
+    for q in [
+        Search::in_dir(root).max_file_size(9_u64),
+        Search::in_dir(root).custom_filter(|e| e.metadata().map_or(false, |m| m.len() < 9)),
+        Search::in_dir(root).also_in(root.join("sub")),
+        Search::in_dir(root).follow_links(true),
+    ] {
+        fs::write(&file, "small").unwrap();
+        let mut files = q.snapshot().unwrap();
+        assert_eq!(
+            files.refresh_trusting_timestamps(MAX_AGE).unwrap(),
+            RefreshOutcome::FullScan
+        );
+        assert_eq!(files.len(), 2);
+        fs::write(&file, "no longer small").unwrap();
+        assert_eq!(
+            files.refresh_trusting_timestamps(MAX_AGE).unwrap(),
+            RefreshOutcome::FullScan
+        );
+        assert_eq!(files.len(), q.snapshot().unwrap().len());
+    }
+    let mut files = Search::in_dir(&file).snapshot().unwrap();
+    assert_eq!(
+        files.refresh_trusting_timestamps(MAX_AGE).unwrap(),
+        RefreshOutcome::FullScan
+    );
+    assert_eq!(files.top_k("", 5), [file.as_path()]);
 }

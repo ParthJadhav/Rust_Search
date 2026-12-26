@@ -1,4 +1,4 @@
-use crate::{CancellationToken, SearchBuilder, SearchError};
+use crate::{search::Visit, CancellationToken, SearchBuilder, SearchError};
 use nucleo_matcher::{
     pattern::{Atom, AtomKind, CaseMatching, Normalization},
     Config, Matcher, Utf32Str,
@@ -7,6 +7,7 @@ use std::{
     cmp::Reverse,
     collections::BinaryHeap,
     path::{Component, Path, PathBuf},
+    time::Duration,
 };
 
 struct Candidate {
@@ -60,14 +61,28 @@ impl Candidate {
     }
 }
 
+/// How a timestamp-based refresh obtained its results.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use = "reused paths may be stale if the filesystem reports cached data"]
+pub enum RefreshOutcome {
+    /// The walker scanned the entire query.
+    FullScan,
+    /// At least one subtree reused rows after checking listings and metadata.
+    Reused,
+}
+
 /// An in-memory set of paths for repeated fuzzy queries. Requires the `fuzzy`
-/// feature. Filesystem changes become visible only after [`Self::refresh`].
+/// feature. Filesystem changes become visible only after [`Self::refresh`] or
+/// [`Self::refresh_trusting_timestamps`].
 ///
 /// For overlapping roots, the first containing root determines both the
 /// searchable relative text and the spelling of the returned path.
 pub struct Snapshot {
     query: SearchBuilder,
     rows: Vec<Candidate>,
+    /// Built by the first [`Self::refresh_trusting_timestamps`].
+    #[cfg(unix)]
+    index: Option<std::sync::Arc<crate::index::Index>>,
 }
 
 impl SearchBuilder {
@@ -91,7 +106,21 @@ impl SearchBuilder {
                 "remove limit before building a snapshot and pass k to top_k",
             ));
         }
-        let walk = crate::Walk::with_token(self, self.threads.unwrap_or(1), false, token.clone())?;
+        Ok(Snapshot {
+            query: self.clone(),
+            rows: self.scan(token, None)?,
+            #[cfg(unix)]
+            index: None,
+        })
+    }
+
+    fn scan(
+        &self,
+        token: &CancellationToken,
+        visit: Option<Visit>,
+    ) -> Result<Vec<Candidate>, SearchError> {
+        let threads = self.threads.unwrap_or(1);
+        let walk = crate::Walk::with_token(self, threads, false, token.clone(), visit)?;
         let roots = std::iter::once(&self.root)
             .chain(&self.extra)
             .map(|root| {
@@ -112,10 +141,7 @@ impl SearchBuilder {
         if token.is_cancelled() {
             return Err(SearchError::Cancelled);
         }
-        Ok(Snapshot {
-            query: self.clone(),
-            rows,
-        })
+        Ok(rows)
     }
 }
 
@@ -146,6 +172,80 @@ impl Snapshot {
     pub fn refresh_cancellable(&mut self, token: &CancellationToken) -> Result<(), SearchError> {
         *self = self.query.snapshot_cancellable(token)?;
         Ok(())
+    }
+
+    /// Allow reuse of paths based on Unix timestamps for up to `max_age`.
+    ///
+    /// **Reused results may be stale.** This trusts directory listings, file
+    /// types, metadata and ignore file reads. Cached filesystem data, changes
+    /// to access rules or edits during a scan can hide changes or errors,
+    /// especially on network, virtual or FUSE filesystems. Use [`Self::refresh`]
+    /// whenever freshness matters.
+    ///
+    /// The first call scans the whole tree and starts recording timestamps.
+    /// New stamps require another scan at least two seconds later before reuse.
+    /// This uses elapsed time, independent of the file server's clock. Later
+    /// calls still read directory entries, but can skip matching and rebuilding
+    /// rows for unchanged subtrees and return [`RefreshOutcome::Reused`].
+    ///
+    /// At the start of each call, `max_age` is measured from the start of the
+    /// last full scan. Reusing even one directory never resets that clock.
+    /// Expiry forces a full scan, even when all timestamps match. This limits
+    /// reuse within the snapshot, not caching by the filesystem itself.
+    /// [`Duration::ZERO`] or [`Self::refresh`] scans in full and drops the records.
+    ///
+    /// Before reuse, each directory listing is compared by raw filename and
+    /// type in filesystem order. A mismatch despite equal metadata forces a
+    /// full scan, as do unreadable listings, special files and directories
+    /// containing more than 8 MiB of listing data in total (name length plus
+    /// two bytes per entry, including ignored entries). Larger listings are
+    /// discarded. A change in enumeration order can also cause a full scan.
+    ///
+    /// Tracked ignore files are compared byte for byte. New rules, unreadable
+    /// files or more than 1 MiB of tracked rule data force a full scan.
+    /// If settled timestamps match but identity, size, link count, permissions
+    /// or ownership changed, the entire query is rescanned. Changes to tracked
+    /// ignore rules, root replacement and metadata errors also trigger a full scan.
+    /// Non-Unix platforms, multiple roots, file roots,
+    /// followed links, size, date and custom filters always use a full scan.
+    ///
+    /// # Errors
+    /// As for [`Self::refresh`]. The old snapshot survives a failure.
+    pub fn refresh_trusting_timestamps(
+        &mut self,
+        max_age: Duration,
+    ) -> Result<RefreshOutcome, SearchError> {
+        self.refresh_trusting_timestamps_cancellable(max_age, &CancellationToken::default())
+    }
+
+    /// As [`Self::refresh_trusting_timestamps`], using a fresh cancellation token.
+    ///
+    /// # Errors
+    /// As for [`Self::refresh_cancellable`]. The old snapshot survives a failure.
+    pub fn refresh_trusting_timestamps_cancellable(
+        &mut self,
+        max_age: Duration,
+        token: &CancellationToken,
+    ) -> Result<RefreshOutcome, SearchError> {
+        if token.is_cancelled() {
+            return Err(SearchError::Cancelled);
+        }
+        #[cfg(unix)]
+        if !max_age.is_zero() && crate::index::supports(&self.query) {
+            return crate::index::refresh(
+                &self.query,
+                token,
+                max_age,
+                &mut self.index,
+                &mut self.rows,
+                |row| &row.path,
+                |visit| self.query.scan(token, Some(visit)),
+            );
+        }
+        #[cfg(not(unix))]
+        let _ = max_age;
+        self.refresh_cancellable(token)?;
+        Ok(RefreshOutcome::FullScan)
     }
 
     /// Rank relative paths by fuzzy subsequence match. Matching ignores case.
