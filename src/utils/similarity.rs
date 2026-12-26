@@ -28,6 +28,8 @@ fn ascii_score(name: &[u8], query: &[u8], positions: &[u128; 128]) -> f64 {
         let window = u128::MAX << i.saturating_sub(radius);
         let available = positions[byte as usize] & !used & window;
         if available != 0 && available.trailing_zeros() as usize <= i + radius {
+            // x & -x isolates the lowest set bit. Each match consumes one
+            // distinct query position, so at most 128 bytes are recorded.
             used |= available & available.wrapping_neg();
             name_matches[count] = byte;
             count += 1;
@@ -99,11 +101,34 @@ mod tests {
                 compare(&name, &query);
             }
         }
-        for (name, query) in [
-            ("abcdef", "bcadef"),
-            ("文件.rs", "file.rs"),
-            ("cafe", "café"),
+        // Radius three. The first 'b' can be too early or already used.
+        for query in ["bxxxxxxb", "bxxxxbxx", "xxxxxxxb"] {
+            for name in ["xxxxbxxx", "bxxxbxxx", "xxxbxxxx"] {
+                compare(name, query);
+                compare(query, name);
+            }
+        }
+        compare("文件.rs", "file.rs");
+        compare("cafe", "café");
+    }
+
+    #[test]
+    fn transpositions_and_prefix_bonus() {
+        // Three mismatched positions count as one transposition.
+        compare("abcdef", "bcadef");
+        // Common prefixes just below, at and above the four-byte cap.
+        for query in ["abcxefgh", "abcdxfgh", "abcdexgh"] {
+            compare("abcdefgh", query);
+        }
+
+        // Both Jaro scores are mathematically 0.7. With strsim's rounding
+        // they land one representable value to either side of the cutoff.
+        let cutoff = 0.7_f64.to_bits();
+        for (name, query, bits) in [
+            ("abcdefghij", "abcdfehgjixxxxxxxxxxxxxxx", cutoff - 1),
+            ("abcxy", "abczzz", cutoff + 1),
         ] {
+            assert_eq!(strsim::jaro(name, query).to_bits(), bits);
             compare(name, query);
         }
     }
