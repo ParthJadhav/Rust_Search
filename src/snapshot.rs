@@ -162,17 +162,26 @@ impl Snapshot {
             snapshot: self,
             matcher: Matcher::new(Config::DEFAULT.match_paths()),
             previous: String::new(),
+            previous_k: 0,
+            page: Box::default(),
             matched: Vec::new(),
         }
     }
 }
 
+const PAGE_LIMIT: usize = 512;
+
 /// Stateful fuzzy matching. Extending an ASCII query only scores paths that
 /// survived the previous query. Deleting or replacing text starts a fresh pass.
+///
+/// Asking for more results for the same query can retain up to 512 ranked
+/// row indices for subsequent calls.
 pub struct Session<'a> {
     snapshot: &'a Snapshot,
     matcher: Matcher,
     previous: String,
+    previous_k: usize,
+    page: Box<[usize]>,
     matched: Vec<usize>,
 }
 
@@ -208,9 +217,23 @@ impl<'a> Session<'a> {
         let rows = &self.snapshot.rows;
         if query.is_empty() || k == 0 {
             self.previous.clear();
+            self.page = Box::default();
             self.matched.clear();
             return Ok(rows.iter().take(k).map(|row| row.path.as_path()).collect());
         }
+        let same = query == self.previous;
+        if same && k.min(self.matched.len()) <= self.page.len() {
+            return Ok(self
+                .page
+                .iter()
+                .take(k)
+                .map(|&i| rows[i].path.as_path())
+                .collect());
+        }
+        // Only widen the heap once the caller asks for a larger prefix.
+        // Keep all matches in row order for later edits, even beyond the page.
+        let paging = same && k > self.previous_k && k <= PAGE_LIMIT;
+        let rank_k = if paging { PAGE_LIMIT } else { k };
         let refine =
             !self.previous.is_empty() && query.is_ascii() && query.starts_with(&self.previous);
         let count = if refine {
@@ -248,7 +271,7 @@ impl<'a> Session<'a> {
                 row.text.len(),
                 i,
             );
-            if best.len() < k {
+            if best.len() < rank_k {
                 best.push(key);
             } else if let Some(mut worst) = best.peek_mut() {
                 if key < *worst {
@@ -260,11 +283,76 @@ impl<'a> Session<'a> {
             return Err(SearchError::Cancelled);
         }
         query.clone_into(&mut self.previous);
+        self.previous_k = k;
         self.matched = matched;
+        let best = best.into_sorted_vec();
+        self.page = if paging {
+            best.iter().map(|key| key.4).collect()
+        } else {
+            Box::default()
+        };
         Ok(best
-            .into_sorted_vec()
             .into_iter()
+            .take(k)
             .map(|key| rows[key.4].path.as_path())
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot() -> Snapshot {
+        Snapshot {
+            query: SearchBuilder::default(),
+            rows: (0..600)
+                .map(|i| {
+                    let text = format!("item-{i:03}/資料.txt");
+                    Candidate {
+                        path: PathBuf::from(&text),
+                        text,
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn growing_pages_match_fresh_rankings() {
+        let snapshot = snapshot();
+        let mut session = snapshot.session();
+        for query in ["item", "ITEM", "資料"] {
+            for k in [10, 10, 5] {
+                assert_eq!(session.top_k(query, k), snapshot.top_k(query, k));
+                assert!(session.page.is_empty());
+            }
+            assert_eq!(session.top_k(query, 20), snapshot.top_k(query, 20));
+            assert_eq!(session.page.len(), PAGE_LIMIT);
+            let token = CancellationToken::default();
+            token.cancel();
+            assert!(matches!(
+                session.top_k_cancellable(query, 30, &token),
+                Err(SearchError::Cancelled)
+            ));
+            for k in [30, 1, PAGE_LIMIT] {
+                assert_eq!(session.top_k(query, k), snapshot.top_k(query, k));
+            }
+            for k in [PAGE_LIMIT + 1, usize::MAX, 0] {
+                assert_eq!(session.top_k(query, k), snapshot.top_k(query, k));
+                assert!(session.page.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn paging_keeps_the_full_match_set_for_edits() {
+        let snapshot = snapshot();
+        let mut session = snapshot.session();
+        session.top_k("item", 10);
+        session.top_k("item", 20);
+        assert!(!session.page.contains(&599));
+        assert_eq!(session.top_k("item-599", 1), snapshot.top_k("item-599", 1));
+        assert!(session.page.is_empty());
     }
 }
