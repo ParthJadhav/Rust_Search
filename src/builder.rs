@@ -5,6 +5,7 @@ use crate::{
 use ignore::DirEntry;
 use std::{
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -57,7 +58,7 @@ pub struct SearchBuilder {
     pub(crate) follow: bool,
     pub(crate) same_fs: bool,
     pub(crate) threads: Option<usize>,
-    pub(crate) excluded_dirs: Vec<PathBuf>,
+    pub(crate) excluded_dirs: Option<Arc<Vec<PathBuf>>>,
 }
 
 impl Default for SearchBuilder {
@@ -85,7 +86,7 @@ impl Default for SearchBuilder {
             follow: false,
             same_fs: false,
             threads: None,
-            excluded_dirs: vec![],
+            excluded_dirs: None,
         }
     }
 }
@@ -351,15 +352,23 @@ impl SearchBuilder {
     }
 
     /// Prune child directories by exact name or path suffix, e.g. `vendor/build`.
-    pub fn exclude_dir(mut self, dir: impl AsRef<Path>) -> Self {
-        self.excluded_dirs.push(dir.as_ref().to_owned());
-        self
+    pub fn exclude_dir(self, dir: impl AsRef<Path>) -> Self {
+        self.exclude_dirs([dir])
     }
 
     /// Prune several child directories as in [`Self::exclude_dir`].
     pub fn exclude_dirs(mut self, dirs: impl IntoIterator<Item = impl AsRef<Path>>) -> Self {
-        self.excluded_dirs
-            .extend(dirs.into_iter().map(|p| p.as_ref().to_owned()));
+        let mut dirs = dirs.into_iter().map(|p| p.as_ref().to_owned()).peekable();
+        if dirs.peek().is_none() {
+            return self;
+        }
+        let list = self.excluded_dirs.get_or_insert_with(Arc::default);
+        if let Some(existing) = Arc::get_mut(list) {
+            existing.extend(dirs);
+        } else {
+            // Include the new paths in the allocation when copying a shared list.
+            *list = Arc::new(list.iter().cloned().chain(dirs).collect());
+        }
         self
     }
 }

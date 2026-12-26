@@ -253,6 +253,26 @@ fn glob_relative_to_each_root_and_overlapping_paths() {
 }
 
 #[test]
+fn directory_exclusions_are_independent_across_queries_and_open_walks() {
+    let d = tree(&["target/x", "src/build/x", "src/keep/x", "vendor/x"]);
+    let root = d.path();
+    let base = Search::in_dir(root).exclude_dir("target");
+    let single = base.clone().exclude_dir("src/build");
+    let batch = base.clone().exclude_dirs(["vendor", "src/keep"]);
+    assert_eq!(paths(&single, root), ["src/keep/x", "vendor/x"]);
+    assert_eq!(paths(&batch, root), ["src/build/x"]);
+    assert_eq!(
+        paths(&base, root),
+        ["src/build/x", "src/keep/x", "vendor/x"]
+    );
+
+    let walk = base.walk().unwrap();
+    let changed = base.exclude_dirs(["src", "vendor"]);
+    assert!(paths(&changed, root).is_empty());
+    assert_eq!(walk.map(Result::unwrap).count(), 3);
+}
+
+#[test]
 fn why_is_a_file_missing() {
     let d = tree(&[
         ".git/HEAD",

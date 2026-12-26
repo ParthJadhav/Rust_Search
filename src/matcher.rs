@@ -195,7 +195,7 @@ impl Matcher {
 }
 
 pub struct Exclusions {
-    dirs: Vec<std::path::PathBuf>,
+    dirs: Option<Arc<Vec<std::path::PathBuf>>>,
     patterns: GlobSet,
 }
 impl Exclusions {
@@ -207,10 +207,32 @@ impl Exclusions {
     }
     pub(crate) fn excludes(&self, path: &Path, relative: &Path, is_dir: bool) -> bool {
         (is_dir
-            && self
-                .dirs
-                .iter()
-                .any(|d| !d.as_os_str().is_empty() && path.ends_with(d)))
+            && self.dirs.as_ref().map_or(false, |dirs| {
+                dirs.iter()
+                    .any(|d| !d.as_os_str().is_empty() && path.ends_with(d))
+            }))
             || (!self.patterns.is_empty() && self.patterns.is_match(relative))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matcher_shares_directory_exclusions_with_derived_queries() {
+        let base = SearchBuilder::default().exclude_dir("target");
+        let derived = base
+            .clone()
+            .limit(1)
+            .exclude_dirs(std::iter::empty::<&str>());
+        let matcher = Matcher::new(&derived).unwrap();
+        let dirs = base.excluded_dirs.as_ref().unwrap();
+        assert!(Arc::ptr_eq(dirs, derived.excluded_dirs.as_ref().unwrap()));
+        assert!(Arc::ptr_eq(
+            dirs,
+            matcher.query.excluded_dirs.as_ref().unwrap()
+        ));
+        assert!(Arc::ptr_eq(dirs, matcher.exclusions.dirs.as_ref().unwrap()));
     }
 }
