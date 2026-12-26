@@ -320,7 +320,14 @@ impl Walk {
                     pending: None,
                 })))
             } else {
-                builder.threads(threads);
+                // A single root at depth zero has no work to split. Keep the
+                // parallel walker for its root handling and error delivery.
+                let workers = if q.threads.is_none() && q.depth == Some(0) && q.extra.is_empty() {
+                    1
+                } else {
+                    threads
+                };
+                builder.threads(workers);
                 Some(Source::Parallel(parallel(builder, matcher, stop.clone())?))
             }
         };

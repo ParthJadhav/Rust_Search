@@ -367,6 +367,25 @@ fn lazy_limit_and_error_accounting() {
 }
 
 #[test]
+fn depth_zero_keeps_the_default_worker_and_reports_root_errors() {
+    let d = tree(&["file"]);
+    let root = d.path();
+    let file = root.join("file");
+    let caller = std::thread::current().id();
+    let q = Search::in_dir(&file).depth(0).custom_filter(move |_| {
+        let on_caller = std::thread::current().id() == caller;
+        on_caller == cfg!(all(target_os = "linux", target_env = "musl"))
+    });
+    assert_eq!(q.build_paths().collect::<Vec<_>>(), [file]);
+    assert_eq!(Search::in_dir(root).depth(0).build_paths().count(), 0);
+    let mut errors = Search::in_dir(root.join("missing"))
+        .depth(0)
+        .build_results();
+    assert!(matches!(errors.next(), Some(Err(SearchError::Walk(_)))));
+    assert!(errors.next().is_none());
+}
+
+#[test]
 fn internal_shutdown_does_not_signal_cancellation() {
     let d = tree(&["one", "two", "three"]);
     for threads in [1, 4] {
