@@ -2,7 +2,12 @@ use crate::{builder::Name, filter, SearchBuilder, SearchError, SearchTarget};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use ignore::DirEntry;
 use regex::{Regex, RegexBuilder};
-use std::{ffi::OsStr, path::Path, sync::Arc, time::SystemTime};
+use std::{
+    ffi::OsStr,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::SystemTime,
+};
 
 /// Strip exactly the components below the root that produced this entry.
 /// Choosing a root by prefix is ambiguous when roots overlap.
@@ -53,9 +58,43 @@ fn expression(
     }
 }
 
+pub struct Literal {
+    text: String,
+    // Clones can change either flag. Lock only the requested mode during setup.
+    compiled: [[Mutex<Option<Arc<Regex>>>; 2]; 2],
+}
+
+impl Literal {
+    pub(crate) fn shared(text: String) -> Arc<Self> {
+        Arc::new(Self {
+            text,
+            compiled: Default::default(),
+        })
+    }
+
+    fn compile(&self, insensitive: bool, exact: bool) -> Result<Arc<Regex>, SearchError> {
+        let slot = &self.compiled[usize::from(insensitive)][usize::from(exact)];
+        let mut cached = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(re) = &*cached {
+            return Ok(Arc::clone(re));
+        }
+        let re = Arc::new(expression(
+            &regex::escape(&self.text),
+            insensitive,
+            exact,
+            false,
+        )?);
+        *cached = Some(Arc::clone(&re));
+        drop(cached);
+        Ok(re)
+    }
+}
+
 pub struct Matcher {
     query: SearchBuilder,
-    name: Option<Regex>,
+    name: Option<Arc<Regex>>,
     extension: Option<Regex>,
     /// One per multi-part extension such as `tar.gz`, capturing the stem.
     endings: Vec<Regex>,
@@ -69,14 +108,9 @@ impl Matcher {
     pub(crate) fn new(q: &SearchBuilder) -> Result<Self, SearchError> {
         let name = match &q.name {
             None => None,
-            Some(Name::Literal(s)) => Some(expression(
-                &regex::escape(s),
-                q.insensitive,
-                q.strict,
-                false,
-            )?),
-            Some(Name::Legacy(s)) => Some(expression(s, q.insensitive, q.strict, true)?),
-            Some(Name::Regex(s)) => Some(expression(s, q.insensitive, false, false)?),
+            Some(Name::Literal(s)) => Some(s.compile(q.insensitive, q.strict)?),
+            Some(Name::Legacy(s)) => Some(Arc::new(expression(s, q.insensitive, q.strict, true)?)),
+            Some(Name::Regex(s)) => Some(Arc::new(expression(s, q.insensitive, false, false)?)),
         };
         let extension = if let Some(s) = &q.legacy_ext {
             Some(expression(s, q.insensitive, true, true)?)
@@ -212,5 +246,31 @@ impl Exclusions {
                 .iter()
                 .any(|d| !d.as_os_str().is_empty() && path.ends_with(d)))
             || (!self.patterns.is_empty() && self.patterns.is_match(relative))
+    }
+}
+
+#[cfg(test)]
+mod literal_tests {
+    use super::{Arc, Matcher, SearchBuilder};
+
+    #[test]
+    fn literal_matchers_are_shared_only_within_a_query_and_mode() {
+        let compiled = |q: &SearchBuilder| Matcher::new(q).unwrap().name.unwrap();
+        let q = SearchBuilder::default().name_contains("report");
+        let clone = q.clone();
+        for mode in [
+            q.clone(),
+            q.clone().strict(),
+            q.clone().ignore_case(),
+            q.clone().strict().ignore_case(),
+        ] {
+            let first = compiled(&mode);
+            assert!(Arc::ptr_eq(&first, &compiled(&mode.clone())));
+        }
+        assert!(Arc::ptr_eq(&compiled(&q), &compiled(&clone)));
+        assert!(!Arc::ptr_eq(
+            &compiled(&q),
+            &compiled(&clone.name_contains("report"))
+        ));
     }
 }
