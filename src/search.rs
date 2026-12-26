@@ -1,7 +1,7 @@
 use crate::{
     filter::{matches_all, FilterType},
     matcher::{relative, Matcher},
-    SearchBuilder, SearchError,
+    SearchBuilder, SearchError, SearchTarget,
 };
 use flume::{Receiver, RecvTimeoutError, SendTimeoutError, TrySendError};
 use ignore::{DirEntry, WalkBuilder, WalkState};
@@ -90,14 +90,42 @@ impl Default for SearchPaths {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Output {
+    Fallible,
+    Paths,
+    Strings,
+}
+
+impl Output {
+    fn shallow_files(self, q: &SearchBuilder, threads: usize) -> bool {
+        // A file-only, depth-one walk has no child directories to search.
+        // Only discard those entries when the caller also discards errors:
+        // the parallel walker can attach ignore-file errors to them.
+        // Keep multiple workers for early results, callbacks and metadata I/O.
+        self != Self::Fallible
+            && q.target == Some(SearchTarget::Files)
+            && q.depth == Some(1)
+            && q.extra.is_empty()
+            && q.threads.is_none()
+            && threads == 0
+            && q.limit.is_none()
+            && !q.follow
+            && !q.same_fs
+            && q.filters.is_empty()
+            && q.max_bytes.is_none()
+            && q.recent.is_none()
+    }
+}
+
 /// Native paths and errors. See [`SearchBuilder::build_results`].
 pub struct SearchResults(Result<Walk, Option<SearchError>>);
 impl SearchResults {
-    pub(crate) fn new(query: &SearchBuilder, legacy: bool) -> Self {
+    pub(crate) fn new(query: &SearchBuilder, output: Output) -> Self {
         // In the same-runner benchmark, both ignore and this crate slowed
         // down substantially with concurrent allocation on musl.
         let default_threads = usize::from(cfg!(all(target_os = "linux", target_env = "musl")));
-        Self(Walk::new(query, query.threads.unwrap_or(default_threads), legacy).map_err(Some))
+        Self(Walk::new(query, query.threads.unwrap_or(default_threads), output).map_err(Some))
     }
 }
 impl Iterator for SearchResults {
@@ -240,15 +268,15 @@ impl Walk {
     pub(crate) fn new(
         q: &SearchBuilder,
         threads: usize,
-        legacy: bool,
+        output: Output,
     ) -> Result<Self, SearchError> {
-        Self::with_token(q, threads, legacy, CancellationToken::default())
+        Self::with_token(q, threads, output, CancellationToken::default())
     }
 
     pub(crate) fn with_token(
         q: &SearchBuilder,
         threads: usize,
-        legacy: bool,
+        output: Output,
         caller: CancellationToken,
     ) -> Result<Self, SearchError> {
         if caller.is_cancelled() {
@@ -278,6 +306,7 @@ impl Walk {
         // Preserve directory-deny predicates in existing 2.x string searches.
         // A rejected directory must not expose descendants to legacy callers.
         let is_custom = |filter: &FilterType| matches!(filter, FilterType::Custom(_));
+        let legacy = output == Output::Strings && q.target.is_none();
         let prune = if legacy && q.filters.iter().any(is_custom) {
             matcher.pruned_directories = true;
             let mut query = q.clone();
@@ -293,7 +322,14 @@ impl Walk {
             None
         } else {
             let mut builder = walker(q);
-            if prune.is_some() || !q.excludes.is_empty() || !q.excluded_dirs.is_empty() {
+            let shallow_files = output.shallow_files(q, threads);
+            if shallow_files {
+                let stop = stop.clone();
+                builder.filter_entry(move |entry| {
+                    !stop.requested()
+                        && (entry.depth() == 0 || entry.file_type().map_or(false, |t| t.is_file()))
+                });
+            } else if prune.is_some() || !q.excludes.is_empty() || !q.excluded_dirs.is_empty() {
                 let exclusions = Arc::clone(&matcher.exclusions);
                 let stop = stop.clone();
                 let now = matcher.now;
@@ -320,7 +356,9 @@ impl Walk {
                     pending: None,
                 })))
             } else {
-                builder.threads(threads);
+                // Keep parallel root/link handling and bounded delivery. One
+                // worker can drain the files without waiting for idle peers.
+                builder.threads(if shallow_files { 1 } else { threads });
                 Some(Source::Parallel(parallel(builder, matcher, stop.clone())?))
             }
         };

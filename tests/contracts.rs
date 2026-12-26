@@ -920,3 +920,68 @@ fn filters_check_the_target_of_a_linked_file_root() {
         }
     }
 }
+
+#[test]
+fn shallow_path_iterators_keep_root_rules_and_file_exclusions() {
+    let d = tree(&[
+        "hit.rs",
+        ".hidden.rs",
+        "skip.rs",
+        "ignored.rs",
+        "other.txt",
+        "child.rs/nested.rs",
+    ]);
+    let root = d.path();
+    fs::write(root.join(".ignore"), "ignored.rs\n").unwrap();
+    let q = Search::in_dir(root)
+        .depth(1)
+        .extensions(["rs"])
+        .exclude_glob("skip.rs");
+    assert_eq!(q.build_paths().collect::<Vec<_>>(), [root.join("hit.rs")]);
+    assert_eq!(
+        q.build().collect::<Vec<_>>(),
+        [root.join("hit.rs").display().to_string()]
+    );
+    let mut all = q.standard_filters(false).build_paths().collect::<Vec<_>>();
+    all.sort();
+    assert_eq!(
+        all,
+        [".hidden.rs", "hit.rs", "ignored.rs"].map(|f| root.join(f))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn shallow_path_iterators_follow_only_root_links_by_default() {
+    use std::os::unix::fs::symlink;
+    let d = tree(&["real/file", "real/sub/nested"]);
+    let root = d.path().join("root");
+    symlink("real", &root).unwrap();
+    symlink("file", root.join("link")).unwrap();
+    symlink("missing", root.join("broken")).unwrap();
+    let q = Search::in_dir(&root).depth(1);
+    assert_eq!(q.build_paths().collect::<Vec<_>>(), [root.join("file")]);
+    let file = root.join("link");
+    assert_eq!(
+        Search::in_dir(&file)
+            .depth(1)
+            .build_paths()
+            .collect::<Vec<_>>(),
+        [file]
+    );
+    assert!(q
+        .follow_links(true)
+        .build_results()
+        .any(|item| item.is_err()));
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "musl")))]
+#[test]
+fn shallow_fallible_search_keeps_child_ignore_errors() {
+    let d = tree(&["hit", "sub/nested"]);
+    fs::write(d.path().join("sub/.ignore"), "**/{\n").unwrap();
+    let q = Search::in_dir(d.path()).depth(1);
+    assert_eq!(q.build_paths().collect::<Vec<_>>(), [d.path().join("hit")]);
+    let errors = |query: &SearchBuilder| query.build_results().filter(Result::is_err).count();
+    assert_eq!(errors(&q), errors(&q.threads(0)));
+}
