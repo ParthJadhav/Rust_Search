@@ -31,34 +31,41 @@ struct Roots<'a> {
 
 impl<'a> Roots<'a> {
     fn new(ordered: &'a [(&'a Path, PathBuf)]) -> Self {
-        // Small searches need no index allocation.
-        let mut by_path = HashMap::new();
-        let mut depths = Vec::new();
-        if ordered.len() >= 16 {
-            by_path.reserve(ordered.len());
-            for (i, (_, prefix)) in ordered.iter().enumerate() {
-                by_path.entry(prefix.as_path()).or_insert(i);
-                let depth = prefix.components().count();
-                if depth >= depths.len() {
-                    depths.resize(depth + 1, false);
-                }
-                depths[depth] = true;
-            }
-        }
         Self {
             ordered,
-            by_path,
-            depths,
+            by_path: HashMap::new(),
+            depths: Vec::new(),
         }
     }
 
-    fn containing<'p>(&self, key: &'p Path) -> Option<(&'a Path, &'p Path)> {
+    fn build_index(&mut self) {
+        self.by_path.reserve(self.ordered.len());
+        for (i, (_, prefix)) in self.ordered.iter().enumerate() {
+            self.by_path.entry(prefix.as_path()).or_insert(i);
+            let depth = prefix.components().count();
+            if depth >= self.depths.len() {
+                self.depths.resize(depth + 1, false);
+            }
+            self.depths[depth] = true;
+        }
+    }
+
+    fn containing<'p>(&mut self, key: &'p Path) -> Option<(&'a Path, &'p Path)> {
+        let matching = |(root, prefix): &(&'a Path, PathBuf)| {
+            let suffix = key.strip_prefix(prefix).ok()?;
+            (!suffix.components().any(|part| part == Component::ParentDir))
+                .then_some((*root, suffix))
+        };
+        if self.ordered.len() < 16 {
+            return self.ordered.iter().find_map(matching);
+        }
+        // A common parent listed first can settle every hit without hashing.
+        if let Some(found) = self.ordered.first().and_then(matching) {
+            return Some(found);
+        }
+
         if self.by_path.is_empty() {
-            return self.ordered.iter().find_map(|(root, prefix)| {
-                let suffix = key.strip_prefix(prefix).ok()?;
-                (!suffix.components().any(|part| part == Component::ParentDir))
-                    .then_some((*root, suffix))
-            });
+            self.build_index();
         }
 
         // Only hash ancestors at configured depths, even for very deep files.
@@ -82,7 +89,7 @@ impl<'a> Roots<'a> {
 }
 
 impl Candidate {
-    fn new(mut path: PathBuf, roots: &Roots<'_>) -> Result<Self, SearchError> {
+    fn new(mut path: PathBuf, roots: &mut Roots<'_>) -> Result<Self, SearchError> {
         // For a single root, entries already have the configured spelling.
         let normalized = (roots.ordered.len() > 1)
             .then(|| absolute(&path))
@@ -155,9 +162,9 @@ impl SearchBuilder {
                 Ok((root.as_path(), normalized))
             })
             .collect::<Result<Vec<_>, SearchError>>()?;
-        let roots = Roots::new(&roots);
+        let mut roots = Roots::new(&roots);
         let mut rows = walk
-            .map(|entry| Candidate::new(entry?.into_path(), &roots))
+            .map(|entry| Candidate::new(entry?.into_path(), &mut roots))
             .collect::<Result<Vec<_>, _>>()?;
         // Resolve the result spelling before sorting, since the row index
         // breaks score ties and also determines empty-query order.
@@ -342,9 +349,10 @@ mod tests {
                 .map(|path| (Path::new(path), PathBuf::from(path)))
                 .collect();
             roots.resize(32, (Path::new("other"), PathBuf::from("other")));
-            let scan = Roots::new(&roots[..paths.len()]);
-            let index = Roots::new(&roots);
-            assert!(!index.by_path.is_empty());
+            let mut scan = Roots::new(&roots[..paths.len()]);
+            let mut index = Roots::new(&roots);
+            assert!(index.containing(Path::new(paths[0])).is_some());
+            assert!(index.by_path.is_empty());
             for path in [
                 "project/src/lib.rs",
                 "project/src/./nested/mod.rs",
@@ -363,6 +371,7 @@ mod tests {
                     "{paths:?} with {path}"
                 );
             }
+            assert!(!index.by_path.is_empty());
             paths.rotate_left(1);
         }
     }
