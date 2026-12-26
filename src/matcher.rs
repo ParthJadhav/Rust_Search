@@ -2,7 +2,12 @@ use crate::{builder::Name, filter, SearchBuilder, SearchError, SearchTarget};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use ignore::DirEntry;
 use regex::{Regex, RegexBuilder};
-use std::{ffi::OsStr, path::Path, sync::Arc, time::SystemTime};
+use std::{
+    ffi::OsStr,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::SystemTime,
+};
 
 /// Strip exactly the components below the root that produced this entry.
 /// Choosing a root by prefix is ambiguous when roots overlap.
@@ -18,7 +23,55 @@ pub fn relative(entry: &DirEntry) -> &Path {
     parts.as_path()
 }
 
-fn globs(patterns: &[String], insensitive: bool) -> Result<GlobSet, SearchError> {
+type CompiledGlobs = Result<Arc<GlobSet>, globset::Error>;
+
+#[derive(Default)]
+struct GlobPatterns {
+    patterns: Vec<String>,
+    // Only ignore_case affects compilation. Lock during setup, never while matching.
+    compiled: Mutex<[Option<CompiledGlobs>; 2]>,
+}
+
+// Arc::make_mut detaches a shared list only when appending a pattern.
+impl Clone for GlobPatterns {
+    fn clone(&self) -> Self {
+        Self {
+            patterns: self.patterns.clone(),
+            compiled: Mutex::default(),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Globs(Option<Arc<GlobPatterns>>);
+
+impl Globs {
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+
+    pub(crate) fn push(&mut self, pattern: String) {
+        let list = Arc::make_mut(self.0.get_or_insert_with(Arc::default));
+        list.patterns.push(pattern);
+        list.compiled = Mutex::default();
+    }
+
+    fn compile(&self, insensitive: bool) -> Result<Option<Arc<GlobSet>>, globset::Error> {
+        let Some(list) = &self.0 else {
+            return Ok(None);
+        };
+        let mut compiled = list
+            .compiled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        compiled[usize::from(insensitive)]
+            .get_or_insert_with(|| globs(&list.patterns, insensitive).map(Arc::new))
+            .clone()
+            .map(Some)
+    }
+}
+
+fn globs(patterns: &[String], insensitive: bool) -> Result<GlobSet, globset::Error> {
     let mut set = GlobSetBuilder::new();
     for pattern in patterns {
         set.add(
@@ -28,7 +81,7 @@ fn globs(patterns: &[String], insensitive: bool) -> Result<GlobSet, SearchError>
                 .build()?,
         );
     }
-    Ok(set.build()?)
+    set.build()
 }
 
 fn expression(
@@ -59,7 +112,7 @@ pub struct Matcher {
     extension: Option<Regex>,
     /// One per multi-part extension such as `tar.gz`, capturing the stem.
     endings: Vec<Regex>,
-    includes: GlobSet,
+    includes: Option<Arc<GlobSet>>,
     pub(crate) exclusions: Arc<Exclusions>,
     pub(crate) now: SystemTime,
     pub(crate) pruned_directories: bool,
@@ -105,7 +158,7 @@ impl Matcher {
             name,
             extension,
             endings,
-            includes: globs(&q.includes, q.insensitive)?,
+            includes: q.includes.compile(q.insensitive)?,
             exclusions: Arc::new(Exclusions::new(q)?),
             now: SystemTime::now(),
             pruned_directories: false,
@@ -185,7 +238,11 @@ impl Matcher {
                 return Ok(false);
             }
         }
-        if !self.includes.is_empty() && !self.includes.is_match(relative(entry)) {
+        if self
+            .includes
+            .as_ref()
+            .map_or(false, |set| !set.is_match(relative(entry)))
+        {
             return Ok(false);
         }
         // Pruning already ran the custom predicates on child directories.
@@ -196,13 +253,13 @@ impl Matcher {
 
 pub struct Exclusions {
     dirs: Vec<std::path::PathBuf>,
-    patterns: GlobSet,
+    patterns: Option<Arc<GlobSet>>,
 }
 impl Exclusions {
     fn new(q: &SearchBuilder) -> Result<Self, SearchError> {
         Ok(Self {
             dirs: q.excluded_dirs.clone(),
-            patterns: globs(&q.excludes, q.insensitive)?,
+            patterns: q.excludes.compile(q.insensitive)?,
         })
     }
     pub(crate) fn excludes(&self, path: &Path, relative: &Path, is_dir: bool) -> bool {
@@ -211,6 +268,37 @@ impl Exclusions {
                 .dirs
                 .iter()
                 .any(|d| !d.as_os_str().is_empty() && path.ends_with(d)))
-            || (!self.patterns.is_empty() && self.patterns.is_match(relative))
+            || self
+                .patterns
+                .as_ref()
+                .map_or(false, |set| set.is_match(relative))
+    }
+}
+
+#[cfg(test)]
+mod glob_tests {
+    use super::{Arc, Matcher, SearchBuilder};
+    use crate::Search;
+
+    #[test]
+    fn compiled_globs_are_shared_only_for_the_same_list_and_case() {
+        let query = || Search::in_dir(".").glob("*.rs").exclude_glob("skip*");
+        let sets = |q: &SearchBuilder| {
+            let m = Matcher::new(q).unwrap();
+            (m.includes.unwrap(), m.exclusions.patterns.clone().unwrap())
+        };
+        let original = query();
+        let copy = original.clone();
+        let (include, exclude) = sets(&original);
+        let (i, e) = sets(&copy);
+        assert!(Arc::ptr_eq(&include, &i) && Arc::ptr_eq(&exclude, &e));
+        for other in [query(), copy.clone().ignore_case()] {
+            let (i, e) = sets(&other);
+            assert!(!Arc::ptr_eq(&include, &i) && !Arc::ptr_eq(&exclude, &e));
+        }
+        let (i, e) = sets(&copy.glob("*.md"));
+        assert!(!Arc::ptr_eq(&include, &i) && Arc::ptr_eq(&exclude, &e));
+        let (i, e) = sets(&original.exclude_glob("test*"));
+        assert!(Arc::ptr_eq(&include, &i) && !Arc::ptr_eq(&exclude, &e));
     }
 }

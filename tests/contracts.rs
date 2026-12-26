@@ -920,3 +920,39 @@ fn filters_check_the_target_of_a_linked_file_root() {
         }
     }
 }
+
+#[test]
+fn glob_changes_are_local_to_each_builder() {
+    let d = tree(&["a.rs", "b.RS", "c.md", "d.txt", "SKIP/file.rs"]);
+    let root = d.path();
+    let q = Search::in_dir(root).glob("**/*.rs").exclude_glob("skip");
+    let folded = q.clone().ignore_case();
+    std::thread::scope(|scope| {
+        scope.spawn(|| assert_eq!(paths(&q, root), ["SKIP/file.rs", "a.rs"]));
+        assert_eq!(paths(&folded, root), ["a.rs", "b.RS"]);
+    });
+    let other = tree(&["new.rs"]);
+    assert_eq!(
+        paths(&q.clone().location(other.path()), other.path()),
+        ["new.rs"]
+    );
+    let extended = folded.glob("*.md").exclude_glob("A.*");
+    assert_eq!(paths(&extended, root), ["b.RS", "c.md"]);
+    let extended = extended.glob("*.txt").exclude_glob("C.*");
+    assert_eq!(paths(&extended, root), ["b.RS", "d.txt"]);
+    assert_eq!(paths(&q, root), ["SKIP/file.rs", "a.rs"]);
+}
+
+#[test]
+fn repeated_glob_errors_preserve_validation_order() {
+    let bad = Search::in_dir(".").exclude_glob("bad[");
+    assert!(matches!(bad.walk(), Err(SearchError::Glob(e)) if e.glob() == Some("bad[")));
+    let both = bad.glob("first[").glob("second[");
+    for q in [both.clone(), both.clone().ignore_case(), both.clone()] {
+        assert!(matches!(q.walk(), Err(SearchError::Glob(e)) if e.glob() == Some("first[")));
+    }
+    assert!(matches!(
+        both.name_regex("[").walk(),
+        Err(SearchError::Regex(_))
+    ));
+}
