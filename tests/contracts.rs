@@ -143,6 +143,38 @@ fn literals_patterns_and_failures() {
 }
 
 #[test]
+fn impossible_literals_preserve_errors_and_directory_predicates() {
+    let d = tree(&["src/main.rs"]);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let q = SearchBuilder::default()
+        .location(d.path())
+        .threads(1)
+        .custom_filter(move |_| {
+            count.fetch_add(1, Ordering::Relaxed);
+            true
+        });
+    for query in [q.clone().name_exact("src/main.rs"), q.name_contains("\0")] {
+        assert_eq!(query.build_paths().count(), 0);
+        assert_eq!(query.build().count(), 0);
+        assert_eq!(calls.swap(0, Ordering::Relaxed), 1);
+        let missing = query.location(d.path().join("missing"));
+        assert!(missing.build_results().next().unwrap().is_err());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn backslash_is_literal_in_a_unix_filename() {
+    let d = tree(&[r"src\main.rs"]);
+    let file = d.path().join(r"src\main.rs");
+    let q = Search::in_dir(&file).threads(1);
+    assert_eq!(q.clone().name_contains(r"\").build().count(), 1);
+    let stem = q.name_exact(r"src\main").extensions(["rs"]);
+    assert_eq!(stem.build_paths().next(), Some(file));
+}
+
+#[test]
 fn multi_part_extensions_match_the_end_of_the_filename() {
     let d = tree(&[
         ".tar.gz",
