@@ -117,9 +117,10 @@ impl SearchBuilder {
 
     /// Stream display strings, skipping errors and replacing invalid UTF-8.
     /// Normally parallel, or lazy on Linux musl. With default thread settings,
-    /// this and [`Self::build_paths`] also read lazily for a single files-only
-    /// root with `standard_filters(false)`, `depth(1)`, a limit from 1 to 10
-    /// and no other filters or traversal options.
+    /// this and [`Self::build_paths`] also read lazily for files under one
+    /// absolute root with `standard_filters(false)`, `depth(1)`, a limit from
+    /// 1 to 10 and no other filters or traversal options. The first call to
+    /// `next()` opens the root, so it can observe changes since construction.
     /// With no explicit entry type, a child directory rejected by a custom
     /// predicate is not searched. Size and date filters only check results, at
     /// every depth. Use [`Self::walk`] for native entries and result-only predicates.

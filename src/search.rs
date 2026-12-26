@@ -89,38 +89,57 @@ enum PathSource {
     },
 }
 
+// The parallel walker can buffer a whole directory before the first hit.
+// Match every field so new options must be considered before bypassing it.
+fn shallow_file_limit(q: &SearchBuilder) -> Option<usize> {
+    let SearchBuilder {
+        limit: Some(limit @ 1..=10),
+        threads: None,
+        depth: Some(1),
+        min_depth: 0,
+        target: Some(SearchTarget::Files),
+        root,
+        extra,
+        standard: false,
+        git_ignore: false,
+        hidden: true,
+        follow: false,
+        same_fs: false,
+        name: None,
+        legacy_ext: None,
+        extensions,
+        includes,
+        excludes,
+        excluded_dirs,
+        filters,
+        max_bytes: None,
+        recent: None,
+        // No patterns remain for these modifiers to affect.
+        strict: _,
+        insensitive: _,
+    } = q
+    else {
+        return None;
+    };
+    // Deferring a relative root until next() could pick up a different cwd.
+    (root.is_absolute()
+        && extra.is_empty()
+        && extensions.is_empty()
+        && includes.is_empty()
+        && excludes.is_empty()
+        && excluded_dirs.is_empty()
+        && filters.is_empty())
+    .then_some(*limit)
+}
+
 impl SearchPaths {
     pub(crate) fn new(q: &SearchBuilder, legacy: bool) -> Self {
-        // Only immediate, unfiltered files need no ignore or matcher state.
-        // The parallel walker can read the whole directory before its first hit.
-        if let Some(remaining @ 1..=10) = q.limit {
-            if q.threads.is_none()
-                && q.depth == Some(1)
-                && q.min_depth == 0
-                && q.target == Some(SearchTarget::Files)
-                && q.extra.is_empty()
-                && q.root != Path::new("-")
-                && !q.standard
-                && !q.git_ignore
-                && q.hidden
-                && !q.follow
-                && !q.same_fs
-                && q.name.is_none()
-                && q.legacy_ext.is_none()
-                && q.extensions.is_empty()
-                && q.includes.is_empty()
-                && q.excludes.is_empty()
-                && q.excluded_dirs.is_empty()
-                && q.filters.is_empty()
-                && q.max_bytes.is_none()
-                && q.recent.is_none()
-            {
-                return Self(PathSource::Files {
-                    root: Some(q.root.clone()),
-                    entries: None,
-                    remaining,
-                });
-            }
+        if let Some(remaining) = shallow_file_limit(q) {
+            return Self(PathSource::Files {
+                root: Some(q.root.clone()),
+                entries: None,
+                remaining,
+            });
         }
         Self(PathSource::Walk(SearchResults::new(q, legacy)))
     }
@@ -491,6 +510,8 @@ mod tests {
             .depth(1)
             .limit(1);
         assert!(matches!(q.build_paths().0, PathSource::Files { .. }));
+        assert_eq!(shallow_file_limit(&q.clone().location(".")), None);
+        assert_eq!(shallow_file_limit(&q.clone().git_ignore(true)), None);
         let Search(paths) = q.clone().limit(10).build();
         assert!(matches!(paths.0, PathSource::Files { .. }));
         for threads in [0, 1, 2] {

@@ -978,3 +978,57 @@ fn small_shallow_file_limits_follow_only_explicit_links() {
     let link = root.join("alias");
     assert_eq!(q.location(&link).build_paths().collect::<Vec<_>>(), [link]);
 }
+
+#[test]
+fn shallow_files_observe_the_root_on_first_read_and_stay_exhausted() {
+    let d = tempdir().unwrap();
+    let root = d.path().join("file");
+    let q = Search::in_dir(&root)
+        .standard_filters(false)
+        .depth(1)
+        .limit(2);
+    let mut paths = q.build_paths();
+    fs::write(&root, "hello").unwrap();
+    assert_eq!(paths.next().as_ref(), Some(&root));
+    assert_eq!(paths.next(), None);
+
+    fs::remove_file(&root).unwrap();
+    let mut missing = q.build_paths();
+    assert_eq!(missing.next(), None);
+    fs::write(&root, "hello").unwrap();
+    assert_eq!(missing.next(), None);
+    assert_eq!(q.build_paths().next(), Some(root));
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn shallow_files_match_the_walker_for_native_names_and_links() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt, os::unix::fs::symlink};
+    let d = tree(&["file", "sub/nested"]);
+    let root = d.path();
+    fs::hard_link(root.join("file"), root.join("second")).unwrap();
+    fs::write(root.join(OsStr::from_bytes(b"native-\xff")), "").unwrap();
+    symlink("sub", root.join("dir-link")).unwrap();
+    symlink("file", root.join("file-link")).unwrap();
+    symlink("missing", root.join("broken")).unwrap();
+
+    let q = Search::in_dir(root)
+        .standard_filters(false)
+        .depth(1)
+        .limit(10);
+    let mut expected = q.build_results().collect::<Result<Vec<_>, _>>().unwrap();
+    expected.sort();
+    assert_eq!(expected.len(), 3);
+    let mut paths = q.build_paths().collect::<Vec<_>>();
+    paths.sort();
+    assert_eq!(paths, expected);
+    let mut strings = q.build().collect::<Vec<_>>();
+    strings.sort();
+    assert_eq!(
+        strings,
+        expected
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+    );
+}
