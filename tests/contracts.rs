@@ -933,10 +933,11 @@ fn shallow_path_iterators_keep_root_rules_and_file_exclusions() {
     ]);
     let root = d.path();
     fs::write(root.join(".ignore"), "ignored.rs\n").unwrap();
-    let q = Search::in_dir(root)
-        .depth(1)
-        .extensions(["rs"])
-        .exclude_glob("skip.rs");
+    let q = Search::in_dir(root).depth(1).extensions(["rs"]);
+    let mut found = q.build_paths().collect::<Vec<_>>();
+    found.sort();
+    assert_eq!(found, ["hit.rs", "skip.rs"].map(|f| root.join(f)));
+    let q = q.exclude_glob("skip.rs");
     assert_eq!(q.build_paths().collect::<Vec<_>>(), [root.join("hit.rs")]);
     assert_eq!(
         q.build().collect::<Vec<_>>(),
@@ -984,4 +985,22 @@ fn shallow_fallible_search_keeps_child_ignore_errors() {
     assert_eq!(q.build_paths().collect::<Vec<_>>(), [d.path().join("hit")]);
     let errors = |query: &SearchBuilder| query.build_results().filter(Result::is_err).count();
     assert_eq!(errors(&q), errors(&q.threads(0)));
+}
+
+#[test]
+fn shallow_files_stream_once_across_the_queue_capacity() {
+    let d = tempdir().unwrap();
+    let mut expected = Vec::new();
+    for i in 0..512 {
+        let file = d.path().join(format!("{i}.txt"));
+        fs::write(&file, "").unwrap();
+        expected.push(file);
+    }
+    expected.sort();
+    let q = Search::in_dir(d.path()).depth(1);
+    assert!(q.build_paths().next().is_some());
+    let mut found = q.build_paths().collect::<Vec<_>>();
+    found.sort();
+    assert_eq!(found, expected);
+    assert_eq!(q.build().count(), expected.len());
 }

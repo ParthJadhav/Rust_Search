@@ -112,6 +112,14 @@ impl Output {
             && q.limit.is_none()
             && !q.follow
             && !q.same_fs
+            // Regex and glob matching can use multiple workers on wide
+            // directories. Keep only plain suffix checks on this path.
+            && q.name.is_none()
+            && q.legacy_ext.is_none()
+            && q.includes.is_empty()
+            && q.excludes.is_empty()
+            && !q.insensitive
+            && !q.extensions.iter().any(|ext| ext.contains('.'))
             && q.filters.is_empty()
             && q.max_bytes.is_none()
             && q.recent.is_none()
@@ -195,28 +203,54 @@ impl Serial {
 }
 
 fn parallel(
-    walker: WalkBuilder,
+    mut walker: WalkBuilder,
     matcher: Matcher,
     stop: Stop,
+    shallow_files: bool,
 ) -> Result<Receiver<Item>, SearchError> {
     let (tx, rx) = flume::bounded(QUEUE);
     std::thread::Builder::new()
         .name("rust-search".into())
         .spawn(move || {
-            let send = |mut item: Item| loop {
-                if stop.requested() {
-                    return WalkState::Quit;
+            let send = {
+                let stop = stop.clone();
+                move |mut item: Item| loop {
+                    if stop.requested() {
+                        return WalkState::Quit;
+                    }
+                    match tx.try_send(item) {
+                        Ok(()) => return WalkState::Continue,
+                        Err(TrySendError::Disconnected(_)) => return WalkState::Quit,
+                        Err(TrySendError::Full(value)) => item = value,
+                    }
+                    match tx.send_timeout(item, CHECK) {
+                        Ok(()) => return WalkState::Continue,
+                        Err(SendTimeoutError::Disconnected(_)) => return WalkState::Quit,
+                        Err(SendTimeoutError::Timeout(value)) => item = value,
+                    }
                 }
-                match tx.try_send(item) {
-                    Ok(()) => return WalkState::Continue,
-                    Err(TrySendError::Disconnected(_)) => return WalkState::Quit,
-                    Err(TrySendError::Full(value)) => item = value,
-                }
-                match tx.send_timeout(item, CHECK) {
-                    Ok(()) => return WalkState::Continue,
-                    Err(SendTimeoutError::Disconnected(_)) => return WalkState::Quit,
-                    Err(SendTimeoutError::Timeout(value)) => item = value,
-                }
+            };
+            let shared;
+            let matcher = if shallow_files {
+                // With one worker, queued files would wait for the entire
+                // directory to be scheduled. Deliver matches here instead.
+                // Explicit roots still go through the normal visitor below.
+                shared = Arc::new(matcher);
+                let matcher = Arc::clone(&shared);
+                let send = send.clone();
+                let stop = stop.clone();
+                walker.filter_entry(move |entry| {
+                    if entry.depth() == 0 {
+                        return true;
+                    }
+                    if !stop.requested() && matches!(matcher.matches(entry), Ok(true)) {
+                        send(Ok(entry.clone()));
+                    }
+                    false
+                });
+                shared.as_ref()
+            } else {
+                &matcher
             };
             let run = || {
                 walker.build_parallel().run(|| {
@@ -323,13 +357,9 @@ impl Walk {
         } else {
             let mut builder = walker(q);
             let shallow_files = output.shallow_files(q, threads);
-            if shallow_files {
-                let stop = stop.clone();
-                builder.filter_entry(move |entry| {
-                    !stop.requested()
-                        && (entry.depth() == 0 || entry.file_type().map_or(false, |t| t.is_file()))
-                });
-            } else if prune.is_some() || !q.excludes.is_empty() || !q.excluded_dirs.is_empty() {
+            if !shallow_files
+                && (prune.is_some() || !q.excludes.is_empty() || !q.excluded_dirs.is_empty())
+            {
                 let exclusions = Arc::clone(&matcher.exclusions);
                 let stop = stop.clone();
                 let now = matcher.now;
@@ -359,7 +389,12 @@ impl Walk {
                 // Keep parallel root/link handling and bounded delivery. One
                 // worker can drain the files without waiting for idle peers.
                 builder.threads(if shallow_files { 1 } else { threads });
-                Some(Source::Parallel(parallel(builder, matcher, stop.clone())?))
+                Some(Source::Parallel(parallel(
+                    builder,
+                    matcher,
+                    stop.clone(),
+                    shallow_files,
+                )?))
             }
         };
         Ok(Self {
