@@ -1,5 +1,5 @@
 use crate::{builder::Name, filter, SearchBuilder, SearchError, SearchTarget};
-use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use globset::{Candidate, GlobBuilder, GlobSet, GlobSetBuilder};
 use ignore::DirEntry;
 use regex::{Regex, RegexBuilder};
 use std::{ffi::OsStr, path::Path, sync::Arc, time::SystemTime};
@@ -60,6 +60,7 @@ pub struct Matcher {
     /// One per multi-part extension such as `tar.gz`, capturing the stem.
     endings: Vec<Regex>,
     includes: GlobSet,
+    defer_file_exclusions: bool,
     pub(crate) exclusions: Arc<Exclusions>,
     pub(crate) now: SystemTime,
     pub(crate) pruned_directories: bool,
@@ -99,8 +100,23 @@ impl Matcher {
                 let pattern = format!(r"(?s)(.+)\.{}", regex::escape(s));
                 expression(&pattern, q.insensitive, true, false)
             })
-            .collect::<Result<_, _>>()?;
+            .collect::<Result<Vec<_>, _>>()?;
+        // Move at most one positive check ahead of a large set. Short lists
+        // were cheap in the walk benchmarks. Even in large sets, globset can
+        // check a blanket extension like **/*.rs before expensive patterns.
+        let defer_file_exclusions = q.excludes.len() >= 16
+            && q.legacy_ext.is_none()
+            && endings.is_empty()
+            && matches!(
+                (&q.name, q.extensions.as_slice(), q.includes.as_slice()),
+                (Some(Name::Literal(_)), [], []) | (None, [_], []) | (None, [], [_])
+            )
+            && !q.excludes.iter().any(|pattern| {
+                let name = pattern.strip_prefix("**/").unwrap_or(pattern);
+                matches!(name, "*" | "**") || name.starts_with("*.")
+            });
         Ok(Self {
+            defer_file_exclusions,
             query: q.clone(),
             name,
             extension,
@@ -139,8 +155,9 @@ impl Matcher {
         let path = entry.path();
         // The walker can bypass filter_entry for explicit roots. Check every
         // file here so a supplied filename obeys the same rules as a child.
-        if !kind.is_dir()
-            && !q.excludes.is_empty()
+        let check_file = !kind.is_dir() && !q.excludes.is_empty();
+        if check_file
+            && !self.defer_file_exclusions
             && self.exclusions.excludes(path, relative(entry), false)
         {
             return Ok(false);
@@ -185,8 +202,16 @@ impl Matcher {
                 return Ok(false);
             }
         }
-        if !self.includes.is_empty() && !self.includes.is_match(relative(entry)) {
-            return Ok(false);
+        let check_exclusions = check_file && self.defer_file_exclusions;
+        if !self.includes.is_empty() || check_exclusions {
+            // Resolve the root-relative path once when both sets need it.
+            let candidate = Candidate::new(relative(entry));
+            if !self.includes.is_empty() && !self.includes.is_match_candidate(&candidate) {
+                return Ok(false);
+            }
+            if check_exclusions && self.exclusions.patterns.is_match_candidate(&candidate) {
+                return Ok(false);
+            }
         }
         // Pruning already ran the custom predicates on child directories.
         let skip_custom = self.pruned_directories && kind.is_dir() && entry.depth() > 0;
@@ -212,5 +237,61 @@ impl Exclusions {
                 .iter()
                 .any(|d| !d.as_os_str().is_empty() && path.ends_with(d)))
             || (!self.patterns.is_empty() && self.patterns.is_match(relative))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Matcher, SearchError};
+    use crate::Search;
+
+    fn many_exclusions() -> crate::SearchBuilder {
+        (0..32).fold(Search::in_dir("."), |q, i| {
+            q.exclude_glob(format!("**/*{i}*draft*"))
+        })
+    }
+
+    #[test]
+    fn cheap_exclusions_still_run_before_an_include() {
+        let small = Search::in_dir(".").exclude_glob("a*").exclude_glob("b*");
+        for query in [
+            small,
+            many_exclusions().exclude_glob("*.rs"),
+            many_exclusions().exclude_glob("**/*.rs"),
+        ] {
+            let matcher = Matcher::new(&query.glob("tenant-*-*")).unwrap();
+            assert!(!matcher.defer_file_exclusions);
+        }
+    }
+
+    #[test]
+    fn file_exclusions_can_short_circuit_alternative_lists() {
+        let query = many_exclusions();
+        let deferred = |q| Matcher::new(&q).unwrap().defer_file_exclusions;
+        let include = query.clone().glob("src/*.rs");
+        assert!(deferred(include.clone()));
+        assert!(!deferred(include.glob("tests/*.rs")));
+        assert!(deferred(query.clone().extensions(["rs"])));
+        assert!(!deferred(query.extensions(["rs", "txt"])));
+    }
+
+    #[test]
+    fn excluded_file_root_skips_metadata_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secret.rs");
+        std::fs::write(&path, []).unwrap();
+        let entry = ignore::Walk::new(&path).next().unwrap().unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        let query = many_exclusions()
+            .location(&path)
+            .extensions(["rs"])
+            .max_file_size(10_u64);
+        assert!(matches!(
+            Matcher::new(&query).unwrap().matches(&entry),
+            Err(SearchError::Metadata { .. })
+        ));
+        let excluded = Matcher::new(&query.exclude_glob("secret.*")).unwrap();
+        assert!(!excluded.matches(&entry).unwrap());
     }
 }
