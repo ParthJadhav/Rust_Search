@@ -143,6 +143,68 @@ fn literals_patterns_and_failures() {
 }
 
 #[test]
+fn long_extension_lists_preserve_literal_and_stem_matching() {
+    let d = tree(&["a.RS", "b.rs", "c.[", "types.d.ts", "plain", "z.λ"]);
+    let root = d.path();
+    let extensions = (0..128)
+        .rev()
+        .map(|i| format!("unused{i}"))
+        .chain(["λ", ".rs", "[", "ts", "d.ts", "rs"].map(String::from));
+    let q = Search::in_dir(root).extensions(extensions);
+    assert_eq!(paths(&q, root), ["b.rs", "c.[", "types.d.ts", "z.λ"]);
+    for stem in ["types", "types.d"] {
+        assert_eq!(paths(&q.clone().name_exact(stem), root), ["types.d.ts"]);
+    }
+    assert_eq!(
+        paths(&q.clone().ignore_case(), root),
+        ["a.RS", "b.rs", "c.[", "types.d.ts", "z.λ"]
+    );
+    assert_eq!(paths(&q.ext("(RS|rs)"), root), ["a.RS", "b.rs"]);
+}
+
+#[test]
+fn long_extension_lists_keep_serial_results_and_errors_in_walk_order() {
+    let d = tree(&["first.z", "last.a"]);
+    let root = d.path();
+    let mut walk = Search::in_dir(root.join("first.z"))
+        .also_in(root.join("missing"))
+        .also_in(root.join("last.a"))
+        .extensions(std::iter::repeat("unused").take(64).chain(["z", "a"]))
+        .walk()
+        .unwrap();
+    assert_eq!(walk.next().unwrap().unwrap().path(), root.join("first.z"));
+    assert!(matches!(walk.next(), Some(Err(SearchError::Walk(_)))));
+    assert_eq!(walk.next().unwrap().unwrap().path(), root.join("last.a"));
+    assert!(walk.next().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn long_extension_lists_compare_native_suffixes() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let d = tree(&["valid.\u{fffd}", "plain", "empty."]);
+    let root = d.path();
+    let valid_suffix = root.join(OsStr::from_bytes(b"\xff.rs"));
+    fs::write(&valid_suffix, "").unwrap();
+    fs::write(root.join(OsStr::from_bytes(b"invalid.\xff")), "").unwrap();
+    let extensions = (0..128)
+        .map(|i| format!("unused{i}"))
+        .chain(["rs", "\u{fffd}", ""].map(String::from));
+    assert_eq!(
+        Search::in_dir(root)
+            .extensions(extensions)
+            .sorted_paths()
+            .unwrap(),
+        [
+            root.join("empty."),
+            root.join("valid.\u{fffd}"),
+            valid_suffix
+        ]
+    );
+}
+
+#[test]
 fn multi_part_extensions_match_the_end_of_the_filename() {
     let d = tree(&[
         ".tar.gz",
