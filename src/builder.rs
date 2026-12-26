@@ -5,6 +5,7 @@ use crate::{
 use ignore::DirEntry;
 use std::{
     path::{Path, PathBuf},
+    sync::{atomic::AtomicBool, Arc},
     time::Duration,
 };
 
@@ -36,6 +37,8 @@ pub enum Name {
 #[allow(clippy::struct_excessive_bools)]
 pub struct SearchBuilder {
     pub(crate) root: PathBuf,
+    // Clones share a scheduling hint until location() replaces the root.
+    pub(crate) small_leaf: Option<Arc<AtomicBool>>,
     pub(crate) extra: Vec<PathBuf>,
     pub(crate) name: Option<Name>,
     pub(crate) strict: bool,
@@ -64,6 +67,7 @@ impl Default for SearchBuilder {
     fn default() -> Self {
         Self {
             root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            small_leaf: None,
             extra: vec![],
             name: None,
             strict: false,
@@ -138,6 +142,7 @@ impl SearchBuilder {
     /// Replace the primary root. A leading standalone `~` expands to the home directory.
     pub fn location(mut self, root: impl AsRef<Path>) -> Self {
         self.root = replace_tilde_with_home_dir(root);
+        self.small_leaf = Some(Arc::default());
         self
     }
 

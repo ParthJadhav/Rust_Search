@@ -9,10 +9,10 @@ use std::{
     collections::HashSet,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// A cloneable, one-way cancellation handle. Create a fresh handle for each query.
@@ -166,7 +166,84 @@ impl Serial {
     }
 }
 
+// This is only a scheduling hint. Keep walking the live tree and consume the
+// hint once, so growth, errors and abandoned walks revert to automatic sizing.
+struct LeafProbe {
+    started: Instant,
+    next: Arc<AtomicBool>,
+    entries: AtomicUsize,
+}
+
+impl LeafProbe {
+    fn start(q: &SearchBuilder, walker: &mut WalkBuilder) -> Option<Arc<Self>> {
+        if q.threads.is_some()
+            || q.depth.is_some()
+            || q.limit.is_some()
+            || !q.extra.is_empty()
+            || q.follow
+            || q.hidden
+            || !q.git_ignore
+            || !q.standard
+            || q.same_fs
+            || !q.excludes.is_empty()
+            || !q.excluded_dirs.is_empty()
+            || !q.filters.is_empty()
+            || q.max_bytes.is_some()
+            || q.recent.is_some()
+        {
+            return None;
+        }
+        let next = q.small_leaf.as_ref()?;
+        if next.swap(false, Ordering::Relaxed) {
+            walker.threads(1);
+        }
+        Some(Arc::new(Self {
+            started: Instant::now(),
+            next: Arc::clone(next),
+            entries: AtomicUsize::new(0),
+        }))
+    }
+}
+
+// Count before matching, since even a large tree can have zero hits. Workers
+// may split a single directory, so merge their bounded counts once on exit.
+const LEAF_LIMIT: usize = 64;
+// Only trade parallelism for startup savings when reaching the root costs
+// less than one idle sleep in ignore 0.4.35. Slow I/O or a busy scheduler
+// conservatively keeps the pool, even if the previous directory was empty.
+const FAST_ROOT: Duration = Duration::from_millis(1);
+struct LeafCount<'a> {
+    probe: &'a LeafProbe,
+    entries: usize,
+}
+
+impl LeafCount<'_> {
+    fn observe(&mut self, entry: &DirEntry) {
+        if self.entries <= LEAF_LIMIT {
+            let directory = entry.file_type().map_or(false, |t| t.is_dir());
+            if entry.depth() == 0 {
+                if !directory || self.probe.started.elapsed() >= FAST_ROOT {
+                    self.entries = LEAF_LIMIT + 1;
+                }
+            } else if directory {
+                self.entries = LEAF_LIMIT + 1;
+            } else {
+                self.entries += 1;
+            }
+        }
+    }
+}
+
+impl Drop for LeafCount<'_> {
+    fn drop(&mut self) {
+        self.probe
+            .entries
+            .fetch_add(self.entries, Ordering::Relaxed);
+    }
+}
+
 fn parallel(
+    probe: Option<Arc<LeafProbe>>,
     walker: WalkBuilder,
     matcher: Matcher,
     stop: Stop,
@@ -192,7 +269,11 @@ fn parallel(
             };
             let run = || {
                 walker.build_parallel().run(|| {
-                    Box::new(|result| {
+                    let mut count = probe
+                        .as_deref()
+                        .map(|probe| LeafCount { probe, entries: 0 });
+                    let (stop, send, matcher) = (&stop, &send, &matcher);
+                    Box::new(move |result| {
                         // Check before matching, including on walks with zero hits.
                         if stop.requested() {
                             return WalkState::Quit;
@@ -201,6 +282,9 @@ fn parallel(
                             Ok(entry) => entry,
                             Err(error) => return send(Err(error.into())),
                         };
+                        if let Some(count) = &mut count {
+                            count.observe(&entry);
+                        }
                         if let Some(error) = entry.error() {
                             if matches!(send(Err(error.clone().into())), WalkState::Quit) {
                                 return WalkState::Quit;
@@ -234,6 +318,7 @@ pub struct Walk {
     stop: Stop,
     seen: Option<HashSet<PathBuf>>,
     remaining: Option<usize>,
+    probe: Option<Arc<LeafProbe>>,
 }
 
 impl Walk {
@@ -289,6 +374,7 @@ impl Walk {
         } else {
             None
         };
+        let mut probe = None;
         let source = if q.limit == Some(0) {
             None
         } else {
@@ -321,7 +407,13 @@ impl Walk {
                 })))
             } else {
                 builder.threads(threads);
-                Some(Source::Parallel(parallel(builder, matcher, stop.clone())?))
+                probe = LeafProbe::start(q, &mut builder);
+                Some(Source::Parallel(parallel(
+                    probe.clone(),
+                    builder,
+                    matcher,
+                    stop.clone(),
+                )?))
             }
         };
         Ok(Self {
@@ -329,6 +421,7 @@ impl Walk {
             stop,
             seen: (!q.extra.is_empty()).then(HashSet::new),
             remaining: q.limit,
+            probe,
         })
     }
 
@@ -375,10 +468,17 @@ impl Iterator for Walk {
             }
             match item {
                 None => {
+                    // Only the consumer knows that even buffered results were drained.
+                    if let Some(probe) = self.probe.take() {
+                        if probe.entries.load(Ordering::Relaxed) <= LEAF_LIMIT {
+                            probe.next.store(true, Ordering::Relaxed);
+                        }
+                    }
                     self.source = None;
                     return None;
                 }
                 Some(Err(e)) => {
+                    self.probe = None;
                     if matches!(e, SearchError::FilterPanicked | SearchError::WorkerPanicked) {
                         self.finish();
                     }
@@ -405,3 +505,106 @@ impl Iterator for Walk {
     }
 }
 impl std::iter::FusedIterator for Walk {}
+
+#[cfg(all(test, not(all(target_os = "linux", target_env = "musl"))))]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn hinted(q: &SearchBuilder) -> bool {
+        q.small_leaf.as_ref().unwrap().load(Ordering::Relaxed)
+    }
+
+    // A real walk can miss the time budget on a busy CI runner.
+    fn seed_hint(q: &SearchBuilder) {
+        q.small_leaf
+            .as_ref()
+            .unwrap()
+            .store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn slow_root_disables_the_hint_even_for_an_empty_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let q = Search::in_dir(dir.path());
+        let mut probe = LeafProbe::start(&q, &mut walker(&q)).unwrap();
+        Arc::get_mut(&mut probe).unwrap().started = Instant::now().checked_sub(FAST_ROOT).unwrap();
+        let root = walker(&q).build().next().unwrap().unwrap();
+        LeafCount {
+            probe: &probe,
+            entries: 0,
+        }
+        .observe(&root);
+        assert!(probe.entries.load(Ordering::Relaxed) > LEAF_LIMIT);
+    }
+
+    #[test]
+    fn dropped_failed_and_growing_walks_consume_the_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        fs::write(&path, "").unwrap();
+        let q = Search::in_dir(dir.path());
+        assert_eq!(q.build_paths().collect::<Vec<_>>(), [path]);
+        seed_hint(&q);
+        fs::write(dir.path().join(".ignore"), "a\n").unwrap();
+        assert_eq!(q.build_paths().count(), 0);
+        seed_hint(&q);
+        fs::remove_file(dir.path().join(".ignore")).unwrap();
+        let mut stream = q.build_results();
+        assert!(stream.next().unwrap().is_ok());
+        drop(stream);
+        assert!(!hinted(&q));
+
+        assert_eq!(q.build_paths().count(), 1);
+        seed_hint(&q);
+        let child = dir.path().join("child");
+        fs::create_dir(&child).unwrap();
+        fs::write(child.join("b"), "").unwrap();
+        assert_eq!(q.build_paths().count(), 2);
+        assert!(!hinted(&q));
+        fs::remove_dir_all(child).unwrap();
+        assert_eq!(q.build_paths().count(), 1);
+        seed_hint(&q);
+        let missing = q.clone().location(dir.path().join("missing"));
+        assert!(!hinted(&missing));
+        dir.close().unwrap();
+        assert_eq!(q.build_results().filter(Result::is_err).count(), 1);
+        assert!(!hinted(&q));
+    }
+
+    #[test]
+    fn count_visits_even_when_nothing_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let q = Search::in_dir(dir.path()).extensions(["rs"]);
+        for i in 0..LEAF_LIMIT {
+            fs::write(dir.path().join(i.to_string()), "").unwrap();
+        }
+        assert_eq!(q.build_paths().count(), 0);
+        seed_hint(&q);
+        fs::write(dir.path().join("more"), "").unwrap();
+        for _ in 0..2 {
+            assert_eq!(q.build_paths().count(), 0);
+            assert!(!hinted(&q));
+        }
+    }
+
+    #[test]
+    fn explicit_options_leave_automatic_sizing_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let q = Search::in_dir(dir.path());
+        seed_hint(&q);
+        for other in [
+            q.clone().threads(0),
+            q.clone().threads(1),
+            q.clone().threads(2),
+            q.clone().depth(1),
+            q.clone().limit(1),
+            q.clone().custom_filter(|_| true),
+            q.clone().also_in(dir.path()),
+        ] {
+            let stream = other.build_results();
+            assert!(hinted(&q));
+            assert_eq!(stream.count(), 0);
+        }
+    }
+}
