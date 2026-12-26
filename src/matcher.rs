@@ -264,7 +264,7 @@ mod literal_tests {
             q.clone().ignore_case(),
             q.clone().strict().ignore_case(),
         ] {
-            let first = compiled(&mode.clone());
+            let first = compiled(&mode);
             assert!(Arc::ptr_eq(&first, &compiled(&mode)));
         }
         assert!(Arc::ptr_eq(&compiled(&q), &compiled(&clone)));
