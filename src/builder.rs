@@ -41,7 +41,7 @@ pub struct SearchBuilder {
     pub(crate) strict: bool,
     pub(crate) legacy_ext: Option<String>,
     pub(crate) extensions: Vec<String>,
-    pub(crate) includes: Vec<String>,
+    pub(crate) includes: crate::matcher::Includes,
     pub(crate) excludes: Vec<String>,
     pub(crate) insensitive: bool,
     pub(crate) target: Option<SearchTarget>,
@@ -69,7 +69,7 @@ impl Default for SearchBuilder {
             strict: false,
             legacy_ext: None,
             extensions: vec![],
-            includes: vec![],
+            includes: crate::matcher::Includes::default(),
             excludes: vec![],
             insensitive: false,
             target: None,
@@ -218,6 +218,10 @@ impl SearchBuilder {
     }
 
     /// Add an alternative root-relative glob. Use `**/*.rs` to cross directories.
+    ///
+    /// Child directories where no include glob can match are not searched, so
+    /// start a pattern with the directories you know, as in `src/**/*.rs`. Like
+    /// excluded directories, skipped ones report no errors.
     pub fn glob(mut self, pattern: impl Into<String>) -> Self {
         self.includes.push(pattern.into());
         self

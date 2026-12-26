@@ -1,6 +1,6 @@
 use crate::{
     filter::{matches_all, FilterType},
-    matcher::{relative, Matcher},
+    matcher::{relative, Matcher, Reach},
     SearchBuilder, SearchError,
 };
 use flume::{Receiver, RecvTimeoutError, SendTimeoutError, TrySendError};
@@ -293,7 +293,15 @@ impl Walk {
             None
         } else {
             let mut builder = walker(q);
-            if prune.is_some() || !q.excludes.is_empty() || !q.excluded_dirs.is_empty() {
+            let reach = Reach::cached(q);
+            if let Some(max) = reach.as_ref().and_then(|reach| reach.depth) {
+                builder.max_depth(Some(q.depth.map_or(max, |depth| depth.min(max))));
+            }
+            if prune.is_some()
+                || reach.is_some()
+                || !q.excludes.is_empty()
+                || !q.excluded_dirs.is_empty()
+            {
                 let exclusions = Arc::clone(&matcher.exclusions);
                 let stop = stop.clone();
                 let now = matcher.now;
@@ -305,7 +313,12 @@ impl Walk {
                     if entry.depth() == 0 || !entry.file_type().map_or(false, |t| t.is_dir()) {
                         return true;
                     }
-                    if exclusions.excludes(entry.path(), relative(entry), true) {
+                    let path = relative(entry);
+                    if exclusions.excludes(entry.path(), path, true)
+                        || reach
+                            .as_ref()
+                            .map_or(false, |r| !r.allows(path, entry.depth()))
+                    {
                         return false;
                     }
                     prune.as_ref().map_or(true, |query| {
