@@ -5,7 +5,7 @@ use regex::{Regex, RegexBuilder};
 use std::{
     ffi::OsStr,
     path::{is_separator, Path},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::SystemTime,
 };
 
@@ -110,7 +110,7 @@ impl Matcher {
             name,
             extension,
             endings,
-            includes: globs(&q.includes, q.insensitive)?,
+            includes: globs(q.includes.patterns(), q.insensitive)?,
             exclusions: Arc::new(Exclusions::new(q)?),
             now: SystemTime::now(),
             pruned_directories: false,
@@ -220,6 +220,37 @@ impl Exclusions {
     }
 }
 
+#[derive(Default)]
+struct IncludePatterns {
+    patterns: Vec<String>,
+    // Prefixes depend only on case mode and whether directories can be results.
+    reach: Mutex<[Option<Arc<Reach>>; 4]>,
+}
+
+impl Clone for IncludePatterns {
+    fn clone(&self) -> Self {
+        Self {
+            patterns: self.patterns.clone(),
+            reach: Mutex::default(),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Includes(Option<Arc<IncludePatterns>>);
+
+impl Includes {
+    fn patterns(&self) -> &[String] {
+        self.0.as_ref().map_or(&[], |list| list.patterns.as_slice())
+    }
+
+    pub(crate) fn push(&mut self, pattern: String) {
+        let list = Arc::make_mut(self.0.get_or_insert_with(Arc::default));
+        list.patterns.push(pattern);
+        list.reach = Mutex::default();
+    }
+}
+
 /// The part of a tree where include globs can match, so a walk can skip the rest.
 pub struct Reach {
     /// Child directories that match or contain the next component of a pattern.
@@ -233,13 +264,25 @@ pub struct Reach {
 }
 impl Reach {
     /// `None` when a match can be anywhere. Expects patterns that compile.
-    pub(crate) fn new(q: &SearchBuilder) -> Option<Self> {
-        if q.includes.is_empty() {
-            return None;
+    pub(crate) fn cached(q: &SearchBuilder) -> Option<Arc<Self>> {
+        let list = q.includes.0.as_ref()?;
+        let mode =
+            usize::from(q.insensitive) * 2 + usize::from(q.target == Some(SearchTarget::Files));
+        // Lock only during walk setup. Each worker uses the immutable result.
+        let mut cache = list
+            .reach
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache[mode].is_none() {
+            cache[mode] = Self::compile(q).map(Arc::new);
         }
+        cache[mode].clone()
+    }
+
+    fn compile(q: &SearchBuilder) -> Option<Self> {
         let (mut dirs, mut open) = (vec![], vec![]);
         let (mut open_depth, mut depth) = (0, Some(0));
-        for pattern in &q.includes {
+        for pattern in q.includes.patterns() {
             let parts: Vec<_> = pattern.split(is_separator).collect();
             let known = parts
                 .iter()
@@ -303,4 +346,28 @@ fn is_single_component(part: &str) -> bool {
         && !part.contains(['[', '\\'])
         && !part.ends_with('.')
         && part.matches('{').count() == part.matches('}').count()
+}
+
+#[cfg(test)]
+mod reach_tests {
+    use super::*;
+
+    #[test]
+    fn derived_globs_compile_only_compatible_prefixes_once() {
+        let files = crate::Search::in_dir(".").glob("src/*.rs");
+        let a = Reach::cached(&files).unwrap();
+        let b = Reach::cached(&files.clone().location("elsewhere")).unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(!a.allows(Path::new("SRC"), 1));
+        let folded = Reach::cached(&files.clone().ignore_case()).unwrap();
+        assert!(folded.allows(Path::new("SRC"), 1));
+        let dirs = Reach::cached(&files.clone().directories()).unwrap();
+        assert!(dirs.allows(Path::new("src/file.rs"), 2));
+        assert!(!a.allows(Path::new("src/file.rs"), 2));
+        let expanded = Reach::cached(&files.clone().glob("tests/*.rs")).unwrap();
+        assert!(expanded.allows(Path::new("tests"), 1));
+        assert!(!a.allows(Path::new("tests"), 1));
+        let grown = Reach::cached(&files.glob("examples/*.rs")).unwrap();
+        assert!(grown.allows(Path::new("examples"), 1));
+    }
 }

@@ -293,7 +293,7 @@ impl Walk {
             None
         } else {
             let mut builder = walker(q);
-            let reach = Reach::new(q);
+            let reach = Reach::cached(q);
             if let Some(max) = reach.as_ref().and_then(|reach| reach.depth) {
                 builder.max_depth(Some(q.depth.map_or(max, |depth| depth.min(max))));
             }
