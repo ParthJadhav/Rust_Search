@@ -4,7 +4,7 @@ use crate::{search::Visit, CancellationToken, RefreshOutcome, SearchBuilder, Sea
 use ignore::gitignore::Gitignore;
 use std::{
     fs,
-    io::{self, BufRead},
+    io::{self, BufRead, Read},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -15,6 +15,10 @@ use std::{
 /// Re-read each new stamp until it has held across typical filesystem ticks.
 /// This reduces collisions, but cannot detect stale metadata.
 const TICK: Duration = Duration::from_secs(2);
+
+/// Maximum total rule bytes retained per index. Insufficient space means a
+/// full walk, never a truncated comparison.
+const RULE_BYTES: usize = 1024 * 1024;
 
 /// Compare other fields from the same metadata read as well. A filesystem
 /// can report a new size, link count or mode while repeating both timestamps.
@@ -34,6 +38,7 @@ struct Entry {
     path: PathBuf,
     /// `None` for a missing or unreadable path.
     stamp: Option<Stamp>,
+    contents: Option<Arc<[u8]>>,
     /// When this stamp was first seen, until a later read finds it unchanged
     /// after [`TICK`]. Measured by the local monotonic clock.
     unsettled: Option<Instant>,
@@ -63,6 +68,7 @@ fn stamp(path: &Path, rule: bool) -> io::Result<Option<Stamp>> {
             ctime: (1, 0),
             ..Stamp::default()
         })),
+        Ok(m) if rule && !m.is_file() => Err(io::ErrorKind::InvalidData.into()),
         Ok(m) => Ok(Some(Stamp {
             id: (m.dev(), m.ino()),
             ctime: (m.ctime(), m.ctime_nsec()),
@@ -101,34 +107,54 @@ impl Entry {
         Self {
             path,
             stamp,
+            contents: None,
             unsettled,
         }
     }
 }
 
-fn first_line(path: &Path) -> Option<String> {
-    if !path.is_file() {
-        return None;
-    }
-    let file = fs::File::open(path).ok()?;
-    io::BufReader::new(file).lines().next()?.ok()
+// Limit the read even if the file grows after the metadata check.
+fn read_rule(path: &Path, size: usize) -> Option<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(size + 1);
+    fs::File::open(path)
+        .ok()?
+        .take(size as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() == size).then_some(bytes)
+}
+
+fn first_line(bytes: Option<&[u8]>) -> Option<String> {
+    bytes?.lines().next()?.ok()
 }
 
 /// Record the files in `dir` that can change what the walker ignores.
-fn rules(dir: &Path, old: Option<&Index>, out: &mut Vec<Entry>) {
-    let mut add = |path| out.push(Entry::new(path, true, old));
+fn rules(dir: &Path, old: Option<&Index>, out: &mut Vec<Entry>, budget: &Mutex<usize>) {
+    let mut add = |path| {
+        let mut entry = Entry::new(path, true, old);
+        let contents = entry.stamp.filter(|s| s.mode != 0).and_then(|s| {
+            let len = usize::try_from(s.size).ok()?;
+            let mut remaining = budget.lock().unwrap();
+            *remaining = remaining.checked_sub(len)?;
+            drop(remaining);
+            read_rule(&entry.path, len).map(Arc::from)
+        });
+        entry.contents.clone_from(&contents);
+        out.push(entry);
+        contents
+    };
     for name in [".gitignore", ".ignore", ".jj", ".git"] {
         let path = dir.join(name);
         // Keep dangling links and unreadable files, whose target may appear.
-        match path.symlink_metadata() {
+        let bytes = match path.symlink_metadata() {
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             _ => add(path.clone()),
-        }
+        };
         if name != ".git" {
             continue;
         }
         // In a linked worktree or submodule, `.git` is a file with the location.
-        let link = first_line(&path)
+        let link = first_line(bytes.as_deref())
             .and_then(|line| line.strip_prefix("gitdir: ").map(|s| s.to_owned().into()));
         let Some(git): Option<PathBuf> = link else {
             add(path.join("info/exclude"));
@@ -140,13 +166,13 @@ fn rules(dir: &Path, old: Option<&Index>, out: &mut Vec<Entry>) {
         if git.is_relative() {
             let local = dir.join(&git);
             let common = local.join("commondir");
-            let shared = first_line(&common).map_or_else(|| local.clone(), |line| local.join(line));
-            add(common);
+            let shared = first_line(add(common).as_deref())
+                .map_or_else(|| local.clone(), |line| local.join(line));
             add(shared.join("info/exclude"));
         }
         let common = git.join("commondir");
         // Match ignore's resolution of the first line of commondir.
-        let shared = first_line(&common).map_or_else(
+        let shared = first_line(add(common).as_deref()).map_or_else(
             || git.clone(),
             |line| {
                 if line.starts_with('.') {
@@ -156,7 +182,6 @@ fn rules(dir: &Path, old: Option<&Index>, out: &mut Vec<Entry>) {
                 }
             },
         );
-        add(common);
         add(shared.join("info/exclude"));
     }
 }
@@ -185,7 +210,7 @@ impl Default for Index {
 
 impl Index {
     /// Start with what lies outside the root.
-    fn outside(q: &SearchBuilder, old: Option<&Self>) -> Self {
+    fn outside(q: &SearchBuilder, old: Option<&Self>, budget: &Mutex<usize>) -> Self {
         let mut index = Self::default();
         if q.standard || q.git_ignore {
             // The walker doesn't say which files it read. Its rules do.
@@ -193,7 +218,7 @@ impl Index {
             index.global = format!("{cwd:?} {:?}", Gitignore::global());
             if let Ok(root) = q.root.canonicalize() {
                 for dir in root.ancestors().skip(1) {
-                    rules(dir, old, &mut index.rules);
+                    rules(dir, old, &mut index.rules, budget);
                 }
             }
         }
@@ -249,6 +274,10 @@ fn compare(
         }
         let current = stamp(&e.path, rule).ok()?;
         if current == e.stamp {
+            if rule && current.map_or(false, |s| s.mode != 0) {
+                let saved = e.contents.as_deref()?;
+                return Some(read_rule(&e.path, saved.len())? == saved);
+            }
             return Some(true);
         }
         if let (Some(old), Some(new)) = (e.stamp, current) {
@@ -282,6 +311,7 @@ fn compare(
 
 /// Records what one scan reads, and skips the directories in `keep`.
 struct Recorder {
+    budget: Mutex<usize>,
     rules: bool,
     old: Option<Arc<Index>>,
     keep: Vec<PathBuf>,
@@ -299,7 +329,7 @@ impl Recorder {
         let dir = Entry::new(path.to_owned(), false, old);
         let mut files = vec![];
         if self.rules {
-            rules(path, old, &mut files);
+            rules(path, old, &mut files, &self.budget);
         }
         let mut found = self.found.lock().unwrap();
         found.0.dirs.push(dir);
@@ -315,9 +345,11 @@ fn record<T>(
     old: Option<&Arc<Index>>,
     keep: Vec<PathBuf>,
     outside: Index,
+    budget: Mutex<usize>,
     scan: impl Fn(Visit) -> Result<Vec<T>, SearchError>,
 ) -> Result<(Vec<T>, Index, Vec<PathBuf>), SearchError> {
     let recorder = Arc::new(Recorder {
+        budget,
         rules: q.standard || q.git_ignore,
         old: old.cloned(),
         keep,
@@ -362,7 +394,8 @@ pub fn refresh<T>(
     scan: impl Fn(Visit) -> Result<Vec<T>, SearchError>,
 ) -> Result<RefreshOutcome, SearchError> {
     let old = index.clone();
-    let outside = Index::outside(q, old.as_deref());
+    let budget = Mutex::new(RULE_BYTES);
+    let outside = Index::outside(q, old.as_deref(), &budget);
     let known = old.as_ref().filter(|old| {
         outside
             .full_scan_started
@@ -385,7 +418,7 @@ pub fn refresh<T>(
             global: old.global.clone(),
             ..Index::default()
         };
-        match record(q, Some(old), keep, outside, &scan) {
+        match record(q, Some(old), keep, outside, Mutex::new(RULE_BYTES), &scan) {
             // A new ignore file can also affect the directories that were kept.
             Ok((new, found, kept)) if !kept.is_empty() && !old.lacks(&found) => {
                 *rows = merge(std::mem::take(rows), new, &kept, path);
@@ -400,7 +433,7 @@ pub fn refresh<T>(
             _ => {}
         }
     }
-    let (new, found, _) = record(q, old.as_ref(), vec![], outside, scan)?;
+    let (new, found, _) = record(q, old.as_ref(), vec![], outside, budget, scan)?;
     *rows = new;
     *index = Some(Arc::new(found));
     Ok(RefreshOutcome::FullScan)
@@ -410,6 +443,30 @@ pub fn refresh<T>(
 mod tests {
     use super::*;
     use crate::{Search, Walk};
+
+    #[test]
+    fn settled_rule_checks_bytes_and_never_trusts_a_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".ignore");
+        let q = Search::in_dir(dir.path());
+        let token = CancellationToken::default();
+        let mut files = vec![];
+        fs::write(&path, "old\n").unwrap();
+        rules(dir.path(), None, &mut files, &Mutex::new(4));
+        files[0].unsettled = None;
+        let check = |entries: &[Entry]| compare(entries, true, &q, &token);
+        assert_eq!(check(&files), Some(vec![true]));
+
+        fs::write(&path, "new\n").unwrap();
+        // Simulate a filesystem reporting identical metadata for both versions.
+        files[0].stamp = stamp(&path, true).unwrap();
+        assert_eq!(check(&files), Some(vec![false]));
+
+        files.clear();
+        rules(dir.path(), None, &mut files, &Mutex::new(3));
+        files[0].unsettled = None;
+        assert_eq!(check(&files), None);
+    }
 
     #[test]
     fn conflicting_metadata_invalidates_even_unchanged_siblings() {
