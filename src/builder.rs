@@ -39,6 +39,7 @@ pub struct SearchBuilder {
     pub(crate) extra: Vec<PathBuf>,
     pub(crate) name: Option<Name>,
     pub(crate) strict: bool,
+    legacy_strict: bool,
     pub(crate) legacy_ext: Option<String>,
     pub(crate) extensions: Vec<String>,
     pub(crate) includes: Vec<String>,
@@ -67,6 +68,7 @@ impl Default for SearchBuilder {
             extra: vec![],
             name: None,
             strict: false,
+            legacy_strict: false,
             legacy_ext: None,
             extensions: vec![],
             includes: vec![],
@@ -154,9 +156,12 @@ impl SearchBuilder {
     }
 
     /// Legacy regex search. Invalid expressions are treated as literal text.
+    /// Replaces the previous name filter and matches substrings unless
+    /// [`Self::strict`] was explicitly called.
     /// Prefer [`Self::name_contains`] for user input or [`Self::name_regex`] for validation.
     pub fn search_input(mut self, input: impl Into<String>) -> Self {
         self.name = Some(Name::Legacy(input.into()));
+        self.strict = self.legacy_strict;
         self
     }
 
@@ -233,6 +238,7 @@ impl SearchBuilder {
 
     /// Match the whole legacy name or stem. For literal matching prefer [`Self::name_exact`].
     pub const fn strict(mut self) -> Self {
+        self.legacy_strict = true;
         self.strict = true;
         self
     }
