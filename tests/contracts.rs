@@ -79,7 +79,7 @@ fn compatibility_routes_and_mac_bundles() {
 fn search_input_preserves_only_explicit_strict_mode() {
     let d = tree(&["foo.rs", "myfoo.rs"]);
     let root = d.path();
-    let q = SearchBuilder::default().location(root);
+    let q = SearchBuilder::default().location(root).files();
     let fresh = paths(&q.clone().search_input("foo"), root);
     assert_eq!(fresh, ["foo.rs", "myfoo.rs"]);
     let replaced = q.clone().name_exact("old").search_input("foo");
