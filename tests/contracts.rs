@@ -76,6 +76,21 @@ fn compatibility_routes_and_mac_bundles() {
 }
 
 #[test]
+fn search_input_preserves_only_explicit_strict_mode() {
+    let d = tree(&["foo.rs", "myfoo.rs"]);
+    let root = d.path();
+    let q = SearchBuilder::default().location(root);
+    let fresh = paths(&q.clone().search_input("foo"), root);
+    assert_eq!(fresh, ["foo.rs", "myfoo.rs"]);
+    let replaced = q.clone().name_exact("old").search_input("foo");
+    assert_eq!(paths(&replaced, root), fresh);
+    assert_eq!(paths(&replaced.strict(), root), ["foo.rs"]);
+
+    let strict = q.strict().name_contains("old").search_input("foo");
+    assert_eq!(paths(&strict, root), ["foo.rs"]);
+}
+
+#[test]
 fn similarity_matches_reference_for_all_orders() {
     let words = ["zzz", "foo", "food", "abc", "bar"];
     fn verify(items: &mut [String], start: usize) {
