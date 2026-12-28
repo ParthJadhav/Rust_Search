@@ -266,6 +266,39 @@ fn invalid_legacy_extension_falls_back_to_literal() {
 }
 
 #[test]
+fn strict_input_with_unmatched_parentheses_matches_literal() {
+    let dir = temp_fixture_dir("strict_parentheses");
+    fs::write(dir.join("a)(b"), "fixture").expect("failed to write fixture");
+    fs::write(dir.join("ab"), "fixture").expect("failed to write fixture");
+
+    let results: Vec<String> = SearchBuilder::default()
+        .location(&dir)
+        .search_input("a)(b")
+        .strict()
+        .build()
+        .collect();
+
+    assert_eq!(results, vec![dir.join("a)(b").to_string_lossy()]);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn legacy_extension_with_unmatched_parentheses_matches_literal() {
+    let dir = temp_fixture_dir("extension_parentheses");
+    fs::write(dir.join("file.a)(b"), "fixture").expect("failed to write fixture");
+    fs::write(dir.join("file.ab"), "fixture").expect("failed to write fixture");
+
+    let results: Vec<String> = SearchBuilder::default()
+        .location(&dir)
+        .ext("a)(b")
+        .build()
+        .collect();
+
+    assert_eq!(results, vec![dir.join("file.a)(b").to_string_lossy()]);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn ignore_case_applies_to_extensions() {
     let dir = temp_fixture_dir("case_extension");
     fs::write(dir.join("UPPER.RS"), "fixture").expect("failed to write fixture");

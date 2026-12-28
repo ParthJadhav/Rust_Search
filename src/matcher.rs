@@ -37,18 +37,26 @@ fn expression(
     exact: bool,
     legacy: bool,
 ) -> Result<Regex, SearchError> {
-    let compile = |s: &str| {
-        let pattern = if exact {
-            format!(r"\A(?:{s})\z")
-        } else {
-            s.to_owned()
-        };
-        RegexBuilder::new(&pattern)
+    let compile = |pattern: &str| {
+        RegexBuilder::new(pattern)
             .case_insensitive(insensitive)
             .build()
     };
-    match compile(text) {
-        Err(regex::Error::Syntax(_)) if legacy => Ok(compile(&regex::escape(text))?),
+    let pattern = |s: &str| {
+        if exact {
+            compile(&format!(r"\A(?:{s})\z"))
+        } else {
+            compile(s)
+        }
+    };
+    let result = if legacy && exact {
+        // The anchor group can accidentally balance unmatched parentheses.
+        compile(text).and_then(|_| pattern(text))
+    } else {
+        pattern(text)
+    };
+    match result {
+        Err(regex::Error::Syntax(_)) if legacy => Ok(pattern(&regex::escape(text))?),
         other => Ok(other?),
     }
 }
