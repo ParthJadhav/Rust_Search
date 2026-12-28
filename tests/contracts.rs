@@ -91,6 +91,32 @@ fn search_input_preserves_only_explicit_strict_mode() {
 }
 
 #[test]
+fn strict_leaves_literal_name_searches_unchanged() {
+    let d = tree(&["hello.rs", "ell.rs", "world.txt"]);
+    let root = d.path();
+    let plain = SearchBuilder::default().location(root).files();
+    for q in [plain.clone(), plain.clone().extensions(["rs"])] {
+        let contains = ["ell.rs", "hello.rs"];
+        let after = q.clone().name_contains("ell").strict();
+        assert_eq!(paths(&after, root), contains);
+        let before = q.clone().strict().name_contains("ell");
+        assert_eq!(paths(&before, root), contains);
+        assert_eq!(paths(&q.name_contains("ell"), root), contains);
+    }
+
+    let stem = plain.clone().extensions(["rs"]);
+    for (q, name) in [(plain.clone(), "ell.rs"), (stem.clone(), "ell")] {
+        let after = q.clone().name_exact(name).strict();
+        assert_eq!(paths(&after, root), ["ell.rs"]);
+        assert_eq!(paths(&q.strict().name_exact(name), root), ["ell.rs"]);
+    }
+
+    // The explicit choice still applies to a later legacy search.
+    let legacy = stem.name_contains("old").strict().search_input("ell");
+    assert_eq!(paths(&legacy, root), ["ell.rs"]);
+}
+
+#[test]
 fn similarity_matches_reference_for_all_orders() {
     let words = ["zzz", "foo", "food", "abc", "bar"];
     fn verify(items: &mut [String], start: usize) {
