@@ -190,7 +190,8 @@ impl SearchBuilder {
     }
 
     /// Legacy extension expression. Supports `(js|ts)`, dotted lists like
-    /// `.lnk|.exe`, and `*` or `.*` (any extension or none). Use
+    /// `.lnk|.exe`, and `*` or `.*` (any extension or none). A leading dot is
+    /// optional shorthand unless a quantifier follows it, as in `.*s`. Use
     /// [`Self::extensions`] for literal values.
     pub fn ext(mut self, ext: impl Into<String>) -> Self {
         self.extensions.clear();
@@ -205,6 +206,13 @@ impl SearchBuilder {
         self.legacy_ext = match ext.as_str() {
             "*" | ".*" => None,
             _ if dotted_list => Some(ext[1..].replace("|.", "|")),
+            // The dot is the operand of a quantifier, as in `.*s`. Malformed
+            // input such as `.{foo` stays shorthand for a literal extension.
+            _ if matches!(ext.as_bytes(), [b'.', b'*' | b'+' | b'?' | b'{', ..])
+                && regex::Regex::new(&ext).is_ok() =>
+            {
+                Some(ext)
+            }
             _ => Some(strip_dot(ext)),
         };
         self
