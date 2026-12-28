@@ -51,7 +51,12 @@ fn expression(
     };
     let result = if legacy && exact {
         // The anchor group can accidentally balance unmatched parentheses.
-        compile(text).and_then(|_| pattern(text))
+        compile(text).and_then(|_| match pattern(text) {
+            // A trailing `(?x)` comment swallows the closing anchor. End it with
+            // a newline, but only here: outside extended mode it is a literal.
+            Err(regex::Error::Syntax(_)) => pattern(&format!("{text}\n")),
+            other => other,
+        })
     } else {
         pattern(text)
     };

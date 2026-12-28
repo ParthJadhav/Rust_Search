@@ -299,6 +299,82 @@ fn legacy_extension_with_unmatched_parentheses_matches_literal() {
 }
 
 #[test]
+fn strict_input_with_trailing_comment_matches_whole_name() {
+    let dir = temp_fixture_dir("strict_comment");
+    for name in ["hello.rs", "hello_world.rs", "xhello.rs"] {
+        fs::write(dir.join(name), "fixture").expect("failed to write fixture");
+    }
+
+    let search = SearchBuilder::default()
+        .location(&dir)
+        .search_input("(?x)hello # filename")
+        .strict();
+    let without_extension: Vec<String> = search.clone().build().collect();
+    let with_extension: Vec<String> = search.ext("rs").build().collect();
+
+    let expected = vec![dir.join("hello.rs").to_string_lossy().into_owned()];
+    assert_eq!(without_extension, expected);
+    assert_eq!(with_extension, expected);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn legacy_extension_with_trailing_comment_matches_whole_extension() {
+    let dir = temp_fixture_dir("extension_comment");
+    for name in ["main.rs", "notes.txt", "main.rsx"] {
+        fs::write(dir.join(name), "fixture").expect("failed to write fixture");
+    }
+
+    let mut results: Vec<String> = SearchBuilder::default()
+        .location(&dir)
+        .ext("(?x)(rs|txt) # source")
+        .build()
+        .collect();
+    results.sort();
+
+    assert_eq!(
+        results,
+        vec![
+            dir.join("main.rs").to_string_lossy(),
+            dir.join("notes.txt").to_string_lossy()
+        ]
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+// Windows does not allow `?` in file names.
+#[cfg(unix)]
+#[test]
+fn invalid_commented_expressions_match_literal() {
+    let dir = temp_fixture_dir("invalid_comment");
+    for name in ["(?x)hello( # filename", "hello", "file.(?x)rs( # source"] {
+        fs::write(dir.join(name), "fixture").expect("failed to write fixture");
+    }
+
+    let names: Vec<String> = SearchBuilder::default()
+        .location(&dir)
+        .search_input("(?x)hello( # filename")
+        .strict()
+        .build()
+        .collect();
+    let extensions: Vec<String> = SearchBuilder::default()
+        .location(&dir)
+        .ext("(?x)rs( # source")
+        .build()
+        .collect();
+
+    assert_eq!(
+        names,
+        vec![dir.join("(?x)hello( # filename").to_string_lossy()]
+    );
+    assert_eq!(
+        extensions,
+        vec![dir.join("file.(?x)rs( # source").to_string_lossy()]
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn ignore_case_applies_to_extensions() {
     let dir = temp_fixture_dir("case_extension");
     fs::write(dir.join("UPPER.RS"), "fixture").expect("failed to write fixture");
