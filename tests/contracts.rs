@@ -312,6 +312,49 @@ fn why_is_a_file_missing() {
 }
 
 #[test]
+fn explain_validates_threads() {
+    let d = tree(&["lib.rs"]);
+    let q = Search::in_dir(d.path()).threads(257);
+    assert!(matches!(q.walk(), Err(SearchError::InvalidOptions(_))));
+    assert!(matches!(
+        q.explain("lib.rs"),
+        Err(SearchError::InvalidOptions(_))
+    ));
+    for threads in [0, 256] {
+        assert_eq!(
+            q.clone().threads(threads).explain("lib.rs").unwrap(),
+            Explanation::Match
+        );
+    }
+}
+
+#[test]
+fn explain_validates_depth_before_reporting_exclusions() {
+    let d = tree(&["lib.rs", "src/lib.rs"]);
+    let q = Search::in_dir(d.path()).min_depth(3).depth(1);
+    assert!(matches!(q.walk(), Err(SearchError::InvalidOptions(_))));
+    assert!(matches!(
+        q.explain("lib.rs"),
+        Err(SearchError::InvalidOptions(_))
+    ));
+    let q = q.min_depth(1);
+    assert_eq!(q.explain("lib.rs").unwrap(), Explanation::Match);
+    assert_eq!(q.explain("src/lib.rs").unwrap(), Explanation::Depth);
+}
+
+#[test]
+fn explain_validates_only_the_primary_root_and_ignores_limits() {
+    let d = tree(&["lib.rs"]);
+    let q = Search::in_dir(d.path()).more_locations(vec!["-"]).limit(0);
+    assert!(matches!(q.walk(), Err(SearchError::InvalidOptions(_))));
+    assert_eq!(q.explain("lib.rs").unwrap(), Explanation::Match);
+    assert!(matches!(
+        Search::in_dir("-").explain("lib.rs"),
+        Err(SearchError::InvalidOptions(_))
+    ));
+}
+
+#[test]
 fn explain_does_not_blame_ignore_rules_for_different_case() {
     let d = tree(&["README.md", "src/lib.rs"]);
     let root = d.path();
