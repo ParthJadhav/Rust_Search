@@ -978,3 +978,59 @@ fn filters_check_the_target_of_a_linked_file_root() {
         }
     }
 }
+
+#[test]
+fn ext_keeps_a_leading_dot_that_a_quantifier_applies_to() {
+    let d = tree(&["main.rs", "app.js", "notes.txt", "x.c", "README", "x.{foo"]);
+    let root = d.path();
+    let q = Search::in_dir(root);
+    let found = |ext: &str| paths(&q.clone().ext(ext), root);
+
+    for ext in [".*s", ".+s", ".?s", ".{2}"] {
+        assert_eq!(found(ext), ["app.js", "main.rs"], "{ext}");
+    }
+    assert_eq!(found(".*s|txt"), ["app.js", "main.rs", "notes.txt"]);
+
+    // The dot still belongs to the pattern alongside a name filter or ignore_case.
+    let strict = q.clone().search_input("main").strict().ext(".*s");
+    assert_eq!(paths(&strict, root), ["main.rs"]);
+    let insensitive = q.clone().ext(".*S");
+    assert!(paths(&insensitive, root).is_empty());
+    assert_eq!(
+        paths(&insensitive.ignore_case(), root),
+        ["app.js", "main.rs"]
+    );
+}
+
+#[test]
+fn ext_still_drops_a_shorthand_leading_dot() {
+    let d = tree(&[
+        "main.rs",
+        "app.js",
+        "mod.ts",
+        "notes.txt",
+        "a.lnk",
+        "b.exe",
+        "x.crs",
+        "README",
+        "x.{foo",
+    ]);
+    let root = d.path();
+    let q = Search::in_dir(root);
+    for (ext, expected) in [
+        (".rs", &["main.rs"][..]),
+        (".lnk|.exe", &["a.lnk", "b.exe"]),
+        (".(js|ts)", &["app.js", "mod.ts"]),
+        (".[jt]s", &["app.js", "mod.ts"]),
+        (".rs|txt", &["main.rs", "notes.txt"]),
+        // Not shorthand: only the first dot can be dropped.
+        ("txt|.rs", &["notes.txt", "x.crs"]),
+        // Invalid as a regex, so matched literally.
+        (".{foo", &["x.{foo"]),
+    ] {
+        assert_eq!(paths(&q.clone().ext(ext), root), expected, "{ext}");
+    }
+    for ext in ["*", ".*"] {
+        assert_eq!(paths(&q.clone().ext(ext), root).len(), 9, "{ext}");
+    }
+}
