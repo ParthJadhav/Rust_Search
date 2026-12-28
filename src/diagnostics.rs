@@ -1,4 +1,8 @@
-use crate::{matcher::Matcher, search::walker, SearchBuilder, SearchError};
+use crate::{
+    matcher::Matcher,
+    search::{validate_options, walker},
+    SearchBuilder, SearchError,
+};
 use std::path::{Component, Path, PathBuf};
 
 /// Why a particular path is or is not eligible for a search.
@@ -28,7 +32,8 @@ impl SearchBuilder {
     /// Additional roots and the result limit are ignored.
     ///
     /// # Errors
-    /// Returns errors for invalid input, unreadable paths or failed predicates.
+    /// Returns errors for invalid relative paths, invalid search configuration,
+    /// unreadable paths or failed predicates.
     pub fn explain(&self, relative: impl AsRef<Path>) -> Result<Explanation, SearchError> {
         let relative = relative.as_ref();
         if relative.as_os_str().is_empty()
@@ -42,6 +47,7 @@ impl SearchBuilder {
         }
         let mut q = self.clone();
         q.extra.clear();
+        validate_options(&q, q.threads.unwrap_or(1))?;
         let matcher = Matcher::new(&q)?;
         let depth = relative.components().count();
         if depth < q.min_depth || q.depth.map_or(false, |max| depth > max) {

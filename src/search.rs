@@ -236,6 +236,26 @@ pub struct Walk {
     remaining: Option<usize>,
 }
 
+pub fn validate_options(q: &SearchBuilder, threads: usize) -> Result<(), SearchError> {
+    if q.depth.map_or(false, |depth| depth < q.min_depth) {
+        return Err(SearchError::InvalidOptions("min_depth exceeds depth"));
+    }
+    if threads > 256 {
+        return Err(SearchError::InvalidOptions(
+            "at most 256 walker threads are supported",
+        ));
+    }
+    if std::iter::once(&q.root)
+        .chain(&q.extra)
+        .any(|p| p == Path::new("-"))
+    {
+        return Err(SearchError::InvalidOptions(
+            "use ./- to search a path named '-'",
+        ));
+    }
+    Ok(())
+}
+
 impl Walk {
     pub(crate) fn new(
         q: &SearchBuilder,
@@ -258,22 +278,7 @@ impl Walk {
             caller,
             shutdown: CancellationToken::default(),
         };
-        if q.depth.map_or(false, |depth| depth < q.min_depth) {
-            return Err(SearchError::InvalidOptions("min_depth exceeds depth"));
-        }
-        if threads > 256 {
-            return Err(SearchError::InvalidOptions(
-                "at most 256 walker threads are supported",
-            ));
-        }
-        if std::iter::once(&q.root)
-            .chain(&q.extra)
-            .any(|p| p == Path::new("-"))
-        {
-            return Err(SearchError::InvalidOptions(
-                "use ./- to search a path named '-'",
-            ));
-        }
+        validate_options(q, threads)?;
         let mut matcher = Matcher::new(q)?;
         // Preserve directory-deny predicates in existing 2.x string searches.
         // A rejected directory must not expose descendants to legacy callers.
