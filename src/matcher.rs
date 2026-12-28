@@ -145,9 +145,10 @@ impl Matcher {
             _ => {}
         }
         let path = entry.path();
-        // The walker can bypass filter_entry for explicit roots. Check every
-        // file here so a supplied filename obeys the same rules as a child.
-        if !kind.is_dir()
+        // filter_entry admits every root and file. Check them here so a supplied
+        // root obeys the same globs as a child. A directory root is only omitted
+        // from results. `exclude_dir` does not apply to it, so pass false.
+        if (entry.depth() == 0 || !kind.is_dir())
             && !q.excludes.is_empty()
             && self.exclusions.excludes(path, relative(entry), false)
         {

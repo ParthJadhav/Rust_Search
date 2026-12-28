@@ -879,6 +879,61 @@ fn exclusion_globs_apply_to_explicit_file_roots() {
     }
 }
 
+#[test]
+fn exclusion_globs_apply_to_directory_roots_in_results_only() {
+    let dir = tree(&["skip/one.rs", "skip/nested/two.rs"]);
+    let root = dir.path().join("skip");
+    let children = [
+        root.join("nested"),
+        root.join("nested/two.rs"),
+        root.join("one.rs"),
+    ];
+    let mut with_root = vec![root.clone()];
+    with_root.extend_from_slice(&children);
+
+    for threads in [1, 2] {
+        let fixtures = SearchBuilder::default()
+            .location("tests/fixtures")
+            .glob("fixtures")
+            .exclude_glob("fixtures")
+            .threads(threads);
+        assert!(fixtures.sorted_paths().unwrap().is_empty());
+
+        // Omitting the root still searches its children.
+        let query = SearchBuilder::default().location(&root).threads(threads);
+        let results = |q: SearchBuilder| q.sorted_paths().unwrap();
+        assert_eq!(results(query.clone().exclude_glob("skip")), children);
+
+        // Other exclusions keep the root. `exclude_dir` only prunes children.
+        assert_eq!(results(query.clone().exclude_glob("other")), with_root);
+        assert_eq!(results(query.exclude_dir("skip")), with_root);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn exclusion_globs_apply_to_symlinked_directory_roots() {
+    let dir = tree(&["real/one.rs", "real/nested/two.rs"]);
+    let root = dir.path().join("link");
+    std::os::unix::fs::symlink(dir.path().join("real"), &root).unwrap();
+
+    for threads in [1, 2] {
+        let query = SearchBuilder::default()
+            .location(&root)
+            .exclude_glob("link")
+            .threads(threads);
+        assert_eq!(
+            query.sorted_paths().unwrap(),
+            [
+                root.join("nested"),
+                root.join("nested/two.rs"),
+                root.join("one.rs"),
+            ],
+            "{threads} threads"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn symlinked_directory_roots_are_omitted_from_explicit_searches() {
