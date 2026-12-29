@@ -24,6 +24,20 @@ fn absolute(path: &Path) -> Result<PathBuf, SearchError> {
 }
 
 impl Candidate {
+    fn exact_filename(&self, query: &str) -> bool {
+        // The searchable text ends in the filename. Check the boundary before
+        // comparing bytes, then confirm on the native path since text is lossy.
+        let text = self.text.as_bytes();
+        let Some(start) = text.len().checked_sub(query.len()) else {
+            return false;
+        };
+        (start == 0 || text[start - 1] == b'/')
+            && text[start..].eq_ignore_ascii_case(query.as_bytes())
+            && self.path.file_name().map_or(false, |name| {
+                name.eq_ignore_ascii_case(std::ffi::OsStr::new(query))
+            })
+    }
+
     fn new(mut path: PathBuf, roots: &[(&Path, PathBuf)]) -> Result<Self, SearchError> {
         // For a single root, entries already have the configured spelling.
         let normalized = (roots.len() > 1).then(|| absolute(&path)).transpose()?;
@@ -153,7 +167,27 @@ impl Snapshot {
     /// use shorter relative text, then ascending native path. Empty input
     /// returns the first `k` paths in native order.
     pub fn top_k(&self, query: &str, k: usize) -> Vec<&Path> {
-        self.session().top_k(query, k)
+        let mut session = self.session();
+        // Probe filename-like queries only. Exact names outrank every other
+        // match, but still need fuzzy scoring for eligibility and ordering.
+        if k > 0 && k <= self.len() && query.contains('.') && !query.contains('/') {
+            let mut exact = self
+                .rows
+                .iter()
+                .enumerate()
+                .filter_map(|(i, row)| row.exact_filename(query).then_some(i));
+            let first: Vec<_> = exact.by_ref().take(k).collect();
+            if first.len() == k {
+                let indices = first.into_iter().chain(exact);
+                let paths = self
+                    .score(query, k, &mut session.matcher, indices, None, None)
+                    .unwrap_or_default();
+                if paths.len() == k {
+                    return paths;
+                }
+            }
+        }
+        session.top_k(query, k)
     }
 
     /// Start a sequence of related edits. Each session has independent state.
@@ -218,7 +252,34 @@ impl<'a> Session<'a> {
         } else {
             rows.len()
         };
+        let indices = (0..count).map(|pos| if refine { self.matched[pos] } else { pos });
         let mut matched = Vec::new();
+        let paths = self.snapshot.score(
+            query,
+            k,
+            &mut self.matcher,
+            indices,
+            Some(&mut matched),
+            token,
+        )?;
+        query.clone_into(&mut self.previous);
+        self.matched = matched;
+        Ok(paths)
+    }
+}
+
+impl Snapshot {
+    fn score(
+        &self,
+        query: &str,
+        k: usize,
+        matcher: &mut Matcher,
+        indices: impl Iterator<Item = usize>,
+        mut survivors: Option<&mut Vec<usize>>,
+        token: Option<&CancellationToken>,
+    ) -> Result<Vec<&Path>, SearchError> {
+        let rows = &self.rows;
+        let cancelled = || token.map_or(false, CancellationToken::is_cancelled);
         let mut best = BinaryHeap::new();
         let atom = Atom::new(
             query,
@@ -228,17 +289,17 @@ impl<'a> Session<'a> {
             false,
         );
         let mut buf = Vec::new();
-        for pos in 0..count {
+        for i in indices {
             if cancelled() {
                 return Err(SearchError::Cancelled);
             }
-            let i = if refine { self.matched[pos] } else { pos };
             let row = &rows[i];
-            let Some(score) = atom.score(Utf32Str::new(&row.text, &mut buf), &mut self.matcher)
-            else {
+            let Some(score) = atom.score(Utf32Str::new(&row.text, &mut buf), matcher) else {
                 continue;
             };
-            matched.push(i);
+            if let Some(out) = &mut survivors {
+                out.push(i);
+            }
             let exact =
                 |s: &std::ffi::OsStr| s.to_str().map_or(false, |s| s.eq_ignore_ascii_case(query));
             let key = (
@@ -259,8 +320,6 @@ impl<'a> Session<'a> {
         if cancelled() {
             return Err(SearchError::Cancelled);
         }
-        query.clone_into(&mut self.previous);
-        self.matched = matched;
         Ok(best
             .into_sorted_vec()
             .into_iter()
