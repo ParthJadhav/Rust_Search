@@ -1,5 +1,6 @@
 use crate::{CancellationToken, SearchBuilder, SearchError};
 use nucleo_matcher::{
+    chars::{normalize, to_lower_case},
     pattern::{Atom, AtomKind, CaseMatching, Normalization},
     Config, Matcher, Utf32Str,
 };
@@ -161,18 +162,39 @@ impl Snapshot {
         Session {
             snapshot: self,
             matcher: Matcher::new(Config::DEFAULT.match_paths()),
-            previous: String::new(),
+            previous: None,
             matched: Vec::new(),
         }
     }
 }
 
-/// Stateful fuzzy matching. Extending an ASCII query only scores paths that
-/// survived the previous query. Deleting or replacing text starts a fresh pass.
+// Compare the actual folded grapheme heads. Appending non-ASCII text can
+// change earlier units (e.g. CRLF), and a Unicode needle cannot match an
+// ASCII haystack even when all its grapheme heads happen to be ASCII.
+fn can_refine(previous: Utf32Str<'_>, next: Utf32Str<'_>) -> bool {
+    match (previous, next) {
+        (Utf32Str::Ascii(prefix), Utf32Str::Ascii(text)) => text.starts_with(prefix),
+        (Utf32Str::Unicode(_), Utf32Str::Ascii(_)) => false,
+        (_, Utf32Str::Unicode(_)) => {
+            // Keep Smart normalization on for both atoms. With it off,
+            // Nucleo's matrix and exact/greedy paths can fold lowercase
+            // letters differently (e.g. final sigma). With it on and a
+            // stable needle, all three require the same subsequence.
+            next.chars().take(previous.len()).eq(previous.chars())
+                && next
+                    .chars()
+                    .all(|c| normalize(c) == c && to_lower_case(c) == c)
+        }
+    }
+}
+
+/// Stateful fuzzy matching. Extending a query scores only the surviving
+/// paths when the matcher can reuse the previous prefix. Edits that can
+/// bring back rejected paths start a fresh pass.
 pub struct Session<'a> {
     snapshot: &'a Snapshot,
     matcher: Matcher,
-    previous: String,
+    previous: Option<Atom>,
     matched: Vec<usize>,
 }
 
@@ -207,19 +229,10 @@ impl<'a> Session<'a> {
         }
         let rows = &self.snapshot.rows;
         if query.is_empty() || k == 0 {
-            self.previous.clear();
+            self.previous = None;
             self.matched.clear();
             return Ok(rows.iter().take(k).map(|row| row.path.as_path()).collect());
         }
-        let refine =
-            !self.previous.is_empty() && query.is_ascii() && query.starts_with(&self.previous);
-        let count = if refine {
-            self.matched.len()
-        } else {
-            rows.len()
-        };
-        let mut matched = Vec::new();
-        let mut best = BinaryHeap::new();
         let atom = Atom::new(
             query,
             CaseMatching::Ignore,
@@ -227,6 +240,16 @@ impl<'a> Session<'a> {
             AtomKind::Fuzzy,
             false,
         );
+        let refine = self.previous.as_ref().map_or(false, |previous| {
+            can_refine(previous.needle_text(), atom.needle_text())
+        });
+        let count = if refine {
+            self.matched.len()
+        } else {
+            rows.len()
+        };
+        let mut matched = Vec::new();
+        let mut best = BinaryHeap::new();
         let mut buf = Vec::new();
         for pos in 0..count {
             if cancelled() {
@@ -259,12 +282,114 @@ impl<'a> Session<'a> {
         if cancelled() {
             return Err(SearchError::Cancelled);
         }
-        query.clone_into(&mut self.previous);
+        // When every row matched, walking the rows directly is cheaper.
+        self.previous = (matched.len() < rows.len()).then_some(atom);
         self.matched = matched;
         Ok(best
             .into_sorted_vec()
             .into_iter()
             .map(|key| rows[key.4].path.as_path())
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Use in-memory rows so filesystem normalization and path length limits
+    // don't change the text presented to the matcher.
+    fn snapshot(texts: impl IntoIterator<Item = String>) -> Snapshot {
+        let mut rows: Vec<_> = texts
+            .into_iter()
+            .map(|text| Candidate {
+                path: PathBuf::from(&text),
+                text,
+            })
+            .collect();
+        rows.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        Snapshot {
+            query: crate::Search::in_dir("."),
+            rows,
+        }
+    }
+
+    #[test]
+    fn unicode_edits_match_fresh_rankings() {
+        #[rustfmt::skip]
+        let parts = [
+            "a", "A", "é", "e", "\u{301}", "e\u{301}", "Σ", "ς", "σ", "ß", "ẞ", "\u{212a}", "k",
+            "請", "求書", "👩", "\u{200d}💻", "👩‍💻", "🇨", "🇦", "🇨🇦", " ", "\\ ", "!^$", "\r\n", "・",
+        ];
+        let index = snapshot(
+            parts
+                .iter()
+                .flat_map(|a| parts.iter().map(move |b| format!("{a}{b}"))),
+        );
+        let mut session = index.session();
+        for prefix in parts {
+            for suffix in parts {
+                let query = format!("{prefix}{suffix}");
+                session.top_k(prefix, 1);
+                assert_eq!(
+                    session.top_k(&query, index.len()),
+                    index.top_k(&query, index.len()),
+                    "{prefix:?} to {query:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn equal_folded_needles_still_rerank_exact_names() {
+        let index = snapshot(["Σ日".to_owned(), "σ日".to_owned(), "他".to_owned()]);
+        let mut session = index.session();
+        for query in ["Σ日", "σ日", "Σ日"] {
+            assert_eq!(session.top_k(query, 1), [Path::new(query)]);
+        }
+    }
+
+    #[test]
+    fn changed_matching_rules_can_recover_a_rejected_path() {
+        for (text, prefix, query) in [
+            // CRLF is two ASCII units but only one Unicode grapheme.
+            ("\r日".to_owned(), "\r\n", "\r\n日"),
+            // The Unicode needle has an ASCII head but rejects ASCII paths.
+            ("ab".to_owned(), "a\u{301}", "ab"),
+            // Appending é turns off Smart normalization. The path's Ⱥ
+            // now folds to ⱥ instead of normalizing to A first.
+            ("Ⱥé".to_owned(), "ⱥ", "ⱥé"),
+            // With Smart normalization off, the matrix misses final sigma
+            // but the extension uses exact or greedy matching and finds it.
+            ("éςxς".to_owned(), "éσ", "éσx"),
+            (format!("éςς{}z", "-".repeat(35_000)), "éσ", "éσz"),
+        ] {
+            let index = snapshot([text]);
+            let mut session = index.session();
+            assert!(session.top_k(prefix, 1).is_empty(), "{prefix:?}");
+            let expected = index.top_k(query, 1);
+            assert_eq!(expected.len(), 1, "{query:?}");
+            assert_eq!(session.top_k(query, 1), expected);
+        }
+    }
+
+    #[test]
+    fn unicode_refinement_across_greedy_fallback() {
+        // Nucleo 0.3.1 switches to greedy above 102,400 matrix cells.
+        // 319 * 321 fits and 320 * 321 doesn't.
+        let prefix = "日".repeat(319);
+        let query = format!("{prefix}日");
+        let index = snapshot([
+            format!("{prefix}-日"),
+            format!("-{query}"),
+            prefix.clone(),
+            format!("{prefix}--"),
+            "他".to_owned(),
+        ]);
+        let mut session = index.session();
+        session.top_k(&prefix, 1);
+        let expected = index.top_k(&query, 4);
+        assert_eq!(expected.len(), 2);
+        assert_eq!(session.top_k(&query, 4), expected);
     }
 }
