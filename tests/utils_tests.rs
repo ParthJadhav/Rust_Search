@@ -43,3 +43,50 @@ fn similarity_sort_paths_supports_pathbufs() {
     similarity_sort_paths(&mut values, "fly");
     assert_eq!(values[0], PathBuf::from("fly.txt"));
 }
+
+#[test]
+fn repeated_filenames_preserve_unicode_scores_and_ties() {
+    let names = [
+        "İstanbul",
+        "i\u{307}STANBUL",
+        "ΣΟΣ",
+        "年度報告",
+        "foo",
+        "FOO",
+    ];
+    let mut paths: Vec<_> = (0..5000)
+        .map(|i| format!("dir-{i}/{}", names[i % names.len()]))
+        .collect();
+    // Exercise both cache hits and the fallback to individual scoring.
+    paths.extend((0..200).map(|i| format!("other/unique-{i}")));
+    for query in ["İSTANBUL", "foo"] {
+        let mut expected = paths.clone();
+        expected.sort_by_cached_key(|path| {
+            let name = path.rsplit('/').next().unwrap().to_lowercase();
+            std::cmp::Reverse(strsim::jaro_winkler(&name, &query.to_lowercase()).to_bits())
+        });
+        similarity_sort(&mut paths, query);
+        assert_eq!(paths, expected);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn repeated_non_utf8_filenames_keep_their_original_bytes() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let mut paths: Vec<_> = (0..5000)
+        .map(|i| {
+            let name = OsString::from_vec(vec![
+                if i % 2 == 0 { b'a' } else { b'b' },
+                0xf0 + (i % 3) as u8,
+            ]);
+            PathBuf::from(format!("dir-{i}")).join(name)
+        })
+        .collect();
+    let mut expected = paths.clone();
+    expected.sort_by_key(|path| !path.file_name().unwrap().to_string_lossy().starts_with('b'));
+    similarity_sort_paths(&mut paths, "b�");
+    assert_eq!(paths, expected);
+}
