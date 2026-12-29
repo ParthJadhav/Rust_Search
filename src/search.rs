@@ -1,6 +1,6 @@
 use crate::{
     filter::{matches_all, FilterType},
-    matcher::{relative, Matcher},
+    matcher::{relative_path, Matcher},
     SearchBuilder, SearchError,
 };
 use flume::{Receiver, RecvTimeoutError, SendTimeoutError, TrySendError};
@@ -310,7 +310,7 @@ impl Walk {
                     if entry.depth() == 0 || !entry.file_type().map_or(false, |t| t.is_dir()) {
                         return true;
                     }
-                    if exclusions.excludes(entry.path(), relative(entry), true) {
+                    if exclusions.excludes(entry.path(), relative_path(entry), true) {
                         return false;
                     }
                     prune.as_ref().map_or(true, |query| {

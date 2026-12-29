@@ -25,6 +25,7 @@ pub use filter::{FileSize, FilterExt, FilterFn};
 // export this in order to use it with custom filter functions
 pub use error::SearchError;
 pub use ignore::DirEntry;
+pub use matcher::relative_path;
 pub use search::{CancellationToken, Search, SearchPaths, SearchResults, Walk};
 pub use utils::{similarity_sort, similarity_sort_paths, similarity_sort_slice};
 

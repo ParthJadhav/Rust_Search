@@ -4,9 +4,38 @@ use ignore::DirEntry;
 use regex::{Regex, RegexBuilder};
 use std::{ffi::OsStr, path::Path, sync::Arc, time::SystemTime};
 
-/// Strip exactly the components below the root that produced this entry.
-/// Choosing a root by prefix is ambiguous when roots overlap.
-pub fn relative(entry: &DirEntry) -> &Path {
+/// Get the path of an entry relative to the search root that produced it. This
+/// is the path that [`SearchBuilder::glob`] and [`SearchBuilder::exclude_glob`]
+/// match.
+///
+/// An entry that is itself a root, either a file or a directory, yields its
+/// filename. A root without a filename (`.`, `..` or `/`) yields its path
+/// unchanged.
+///
+/// When roots overlap, a search returns only one entry for each path. One thread
+/// visits the roots in order. With more threads, any root that contains the path
+/// may supply the entry. Entries from different roots can share a relative path,
+/// so use [`DirEntry::path`] to open or identify files.
+///
+/// ```
+/// use rust_search::{relative_path, Search};
+///
+/// let search = Search::in_dir("tests/fixtures/subdir")
+///     .also_in("tests/fixtures") // contains the first root
+///     .also_in("README.md") // a file root
+///     .glob("*.{rs,md}")
+///     .threads(1);
+///
+/// let mut found = Vec::new();
+/// for entry in search.walk()? {
+///     found.push(relative_path(&entry?).display().to_string());
+/// }
+/// assert_eq!(found, ["nested.rs", "hello.rs", "README.md"]);
+/// # Ok::<(), rust_search::SearchError>(())
+/// ```
+pub fn relative_path(entry: &DirEntry) -> &Path {
+    // Strip exactly the components below the root that produced this entry.
+    // Choosing a root by prefix is ambiguous when roots overlap.
     let path = entry.path();
     if entry.depth() == 0 {
         return path.file_name().map_or(path, Path::new);
@@ -155,7 +184,7 @@ impl Matcher {
         // from results. `exclude_dir` does not apply to it, so pass false.
         if (entry.depth() == 0 || !kind.is_dir())
             && !q.excludes.is_empty()
-            && self.exclusions.excludes(path, relative(entry), false)
+            && self.exclusions.excludes(path, relative_path(entry), false)
         {
             return Ok(false);
         }
@@ -199,7 +228,7 @@ impl Matcher {
                 return Ok(false);
             }
         }
-        if !self.includes.is_empty() && !self.includes.is_match(relative(entry)) {
+        if !self.includes.is_empty() && !self.includes.is_match(relative_path(entry)) {
             return Ok(false);
         }
         // Pruning already ran the custom predicates on child directories.

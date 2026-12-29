@@ -1,9 +1,10 @@
 use rust_search::{
-    similarity_sort, Explanation, FileSize, FilterExt, Search, SearchBuilder, SearchError,
+    relative_path, similarity_sort, Explanation, FileSize, FilterExt, Search, SearchBuilder,
+    SearchError,
 };
 use std::{
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicUsize, Ordering},
         mpsc, Arc, Mutex,
@@ -1114,4 +1115,91 @@ fn ext_still_drops_a_shorthand_leading_dot() {
     for ext in ["*", ".*"] {
         assert_eq!(paths(&q.clone().ext(ext), root).len(), 9, "{ext}");
     }
+}
+
+/// Sorted pairs of full and root-relative paths, the same at 1 and 3 threads.
+fn relative_paths(q: &SearchBuilder) -> Vec<(PathBuf, PathBuf)> {
+    let results = |n| {
+        let mut found: Vec<_> = q
+            .clone()
+            .threads(n)
+            .walk()
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (entry.path().to_owned(), relative_path(&entry).to_owned())
+            })
+            .collect();
+        found.sort();
+        found
+    };
+    let serial = results(1);
+    assert_eq!(serial, results(3));
+    serial
+}
+
+#[test]
+fn relative_path_uses_the_root_that_satisfied_the_glob() {
+    let d = tree(&[
+        "notes.md",
+        "source/one.rs",
+        "source/tests/deep/three.rs",
+        "source/tests/two.rs",
+    ]);
+    let root = d.path();
+    let source = root.join("source");
+    let notes = root.join("notes.md");
+    let expected = [
+        (notes.clone(), "notes.md".into()),
+        (source.join("one.rs"), "source/one.rs".into()),
+        (
+            source.join("tests/deep/three.rs"),
+            "tests/deep/three.rs".into(),
+        ),
+        (source.join("tests/two.rs"), "source/tests/two.rs".into()),
+    ];
+    // Only the outer root satisfies `source/...` and only the inner one
+    // satisfies `tests/...`, whichever of them comes first.
+    for (first, second) in [(root, source.as_path()), (source.as_path(), root)] {
+        let q = Search::in_dir(first)
+            .also_in(second)
+            .also_in(&notes)
+            .glob("source/*.rs")
+            .glob("source/tests/*.rs")
+            .glob("tests/deep/*.rs")
+            .glob("notes.md");
+        assert_eq!(relative_paths(&q), expected);
+    }
+}
+
+#[test]
+fn relative_path_of_a_root_is_its_filename() {
+    let d = tree(&["project/src/lib.rs"]);
+    let project = d.path().join("project");
+    let file = project.join("src/lib.rs");
+    assert_eq!(
+        relative_paths(&Search::in_dir(&file)),
+        [(file.clone(), "lib.rs".into())]
+    );
+    assert_eq!(
+        relative_paths(&SearchBuilder::default().location(&project)),
+        [
+            (project.clone(), "project".into()),
+            (project.join("src"), "src".into()),
+            (file, "src/lib.rs".into()),
+        ]
+    );
+}
+
+#[test]
+fn relative_path_of_a_root_without_a_filename_is_unchanged() {
+    for root in [".", "..", "/"] {
+        let q = SearchBuilder::default().location(root).depth(0);
+        assert_eq!(relative_paths(&q), [(root.into(), root.into())]);
+    }
+    let q = Search::in_dir(".").depth(2).glob("src/lib.rs");
+    assert_eq!(
+        relative_paths(&q),
+        [(Path::new(".").join("src/lib.rs"), "src/lib.rs".into())]
+    );
 }

@@ -42,6 +42,7 @@ for entry in routes.walk()? {
 | A multi-part ending | `.extensions(["tar.gz", "d.ts"])` |
 | A filename regex | `.name_regex(r"^report-[0-9]+\.csv$")` |
 | A pattern relative to each root | `.glob("src/**/*.rs").exclude_glob("**/generated")` |
+| The path those globs match, for display | `relative_path(&entry)` on an entry from `.walk()?` |
 | Recent files under a size cap | `.modified_within(Duration::from_secs(3600)).max_file_size(1_048_576_u64)` |
 | Another root | `.also_in("../shared")` |
 | Only entries directly inside the root | `.depth(1)` |
