@@ -77,7 +77,16 @@ impl Default for Search {
 }
 
 /// Native paths with errors skipped. See [`SearchBuilder::build_paths`].
-pub struct SearchPaths(pub(crate) SearchResults);
+pub struct SearchPaths(SearchResults);
+impl SearchPaths {
+    pub(crate) fn new(query: &SearchBuilder, legacy: bool) -> Self {
+        if query.limit == Some(0) {
+            // Paths skip setup errors, so we can start in the exhausted state.
+            return Self(SearchResults(Err(None)));
+        }
+        Self(SearchResults::new(query, legacy))
+    }
+}
 impl Iterator for SearchPaths {
     type Item = PathBuf;
     fn next(&mut self) -> Option<PathBuf> {
