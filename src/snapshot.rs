@@ -227,6 +227,7 @@ impl<'a> Session<'a> {
             AtomKind::Fuzzy,
             false,
         );
+        let needle_len = atom.needle_text().len();
         let mut buf = Vec::new();
         for pos in 0..count {
             if cancelled() {
@@ -234,6 +235,11 @@ impl<'a> Session<'a> {
             }
             let i = if refine { self.matched[pos] } else { pos };
             let row = &rows[i];
+            // Each needle character needs a distinct position. The path's byte
+            // length bounds its positions, but a query grapheme can span many bytes.
+            if needle_len > row.text.len() {
+                continue;
+            }
             let Some(score) = atom.score(Utf32Str::new(&row.text, &mut buf), &mut self.matcher)
             else {
                 continue;
