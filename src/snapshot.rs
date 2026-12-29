@@ -1,5 +1,6 @@
 use crate::{CancellationToken, SearchBuilder, SearchError};
 use nucleo_matcher::{
+    chars::{normalize, to_lower_case},
     pattern::{Atom, AtomKind, CaseMatching, Normalization},
     Config, Matcher, Utf32Str,
 };
@@ -10,8 +11,60 @@ use std::{
 };
 
 struct Candidate {
-    path: PathBuf,
-    text: String,
+    // Both buffers are immutable. Drop their capacities to fit the mask
+    // without growing the row, even on 32-bit targets.
+    path: Box<Path>,
+    text: Box<str>,
+    mask: u64,
+}
+
+// Spread nearby codepoints across 64 bits. Collisions, repeated letters
+// and ignoring order can only send extra rows to the real scorer.
+const fn char_bit(c: char) -> u64 {
+    1 << ((c as u32).wrapping_mul(0x9e37_79b9) >> 26)
+}
+
+// Use the processed needle. A query grapheme can contain more scalars
+// than Nucleo tries to match. Any subset is safe, so bound the extra
+// work on unusually long queries.
+fn needle_mask(atom: &Atom) -> u64 {
+    atom.needle_text()
+        .chars()
+        .take(64)
+        .fold(0, |mask, c| mask | char_bit(c))
+}
+
+// Adjacent paths often share long directory names. Cache the last non-ASCII
+// character per slot for this scan only, checking the full key on every hit.
+struct MaskBuilder([(char, u64); 256]);
+
+impl MaskBuilder {
+    const fn new() -> Self {
+        Self([('\0', 0); 256])
+    }
+
+    fn mask(&mut self, text: &str) -> u64 {
+        // Nucleo takes the first scalar of each grapheme. Including all
+        // scalars avoids segmenting every path during snapshot construction.
+        text.chars().fold(0, |mask, c| {
+            if c.is_ascii() {
+                return mask | char_bit(c.to_ascii_lowercase());
+            }
+            let slot = c as usize % self.0.len();
+            let entry = &mut self.0[slot];
+            if entry.0 != c {
+                // Smart normalization depends on the query. Cover both
+                // settings, with and without simple case folding.
+                let normalized = normalize(c);
+                let bits = char_bit(c)
+                    | char_bit(to_lower_case(c))
+                    | char_bit(normalized)
+                    | char_bit(to_lower_case(normalized));
+                *entry = (c, bits);
+            }
+            mask | entry.1
+        })
+    }
 }
 
 // Use the walker's lexical definition of identity. Canonicalization would
@@ -24,7 +77,11 @@ fn absolute(path: &Path) -> Result<PathBuf, SearchError> {
 }
 
 impl Candidate {
-    fn new(mut path: PathBuf, roots: &[(&Path, PathBuf)]) -> Result<Self, SearchError> {
+    fn new(
+        mut path: PathBuf,
+        roots: &[(&Path, PathBuf)],
+        masks: &mut MaskBuilder,
+    ) -> Result<Self, SearchError> {
         // For a single root, entries already have the configured spelling.
         let normalized = (roots.len() > 1).then(|| absolute(&path)).transpose()?;
         let key = normalized.as_deref().unwrap_or(&path);
@@ -56,7 +113,11 @@ impl Candidate {
         });
         #[cfg(windows)]
         let text = text.replace('\\', "/");
-        Ok(Self { path, text })
+        Ok(Self {
+            mask: masks.mask(&text),
+            path: path.into_boxed_path(),
+            text: text.into_boxed_str(),
+        })
     }
 }
 
@@ -103,8 +164,9 @@ impl SearchBuilder {
                 Ok((root.as_path(), normalized))
             })
             .collect::<Result<Vec<_>, SearchError>>()?;
+        let mut masks = MaskBuilder::new();
         let mut rows = walk
-            .map(|entry| Candidate::new(entry?.into_path(), &roots))
+            .map(|entry| Candidate::new(entry?.into_path(), &roots, &mut masks))
             .collect::<Result<Vec<_>, _>>()?;
         // Resolve the result spelling before sorting, since the row index
         // breaks score ties and also determines empty-query order.
@@ -209,7 +271,7 @@ impl<'a> Session<'a> {
         if query.is_empty() || k == 0 {
             self.previous.clear();
             self.matched.clear();
-            return Ok(rows.iter().take(k).map(|row| row.path.as_path()).collect());
+            return Ok(rows.iter().take(k).map(|row| row.path.as_ref()).collect());
         }
         let refine =
             !self.previous.is_empty() && query.is_ascii() && query.starts_with(&self.previous);
@@ -227,6 +289,7 @@ impl<'a> Session<'a> {
             AtomKind::Fuzzy,
             false,
         );
+        let needed = needle_mask(&atom);
         let mut buf = Vec::new();
         for pos in 0..count {
             if cancelled() {
@@ -234,6 +297,9 @@ impl<'a> Session<'a> {
             }
             let i = if refine { self.matched[pos] } else { pos };
             let row = &rows[i];
+            if row.mask & needed != needed {
+                continue;
+            }
             let Some(score) = atom.score(Utf32Str::new(&row.text, &mut buf), &mut self.matcher)
             else {
                 continue;
@@ -264,7 +330,57 @@ impl<'a> Session<'a> {
         Ok(best
             .into_sorted_vec()
             .into_iter()
-            .map(|key| rows[key.4].path.as_path())
+            .map(|key| rows[key.4].path.as_ref())
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mask_fits_in_original_row() {
+        use std::mem::size_of;
+        assert!(size_of::<Candidate>() <= size_of::<(PathBuf, String)>());
+    }
+
+    #[test]
+    fn mask_keeps_every_nucleo_match() {
+        let mut masks = MaskBuilder::new();
+        let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
+        let mut buf = Vec::new();
+        #[rustfmt::skip]
+        let parts = [
+            "", "A", "x", "é", "É", "e\u{301}", "E", "ß",
+            "ẞ", "s", "Σ", "ς", "σ", "\u{212a}", "k", "İ",
+            "i", "Ā", "Ȁ", "資料", "👩‍💻", "👩", "🇨🇦", "�",
+            "/", ".", "^!$ ", "\\",
+        ];
+        for query in parts
+            .into_iter()
+            .chain(["éx", "Ex", "σk", "資料/", "👩x", "a."])
+        {
+            let atom = Atom::new(
+                query,
+                CaseMatching::Ignore,
+                Normalization::Smart,
+                AtomKind::Fuzzy,
+                false,
+            );
+            let needed = needle_mask(&atom);
+            for first in parts {
+                for last in parts {
+                    let text = format!("{first}{last}");
+                    let mask = masks.mask(&text);
+                    if atom
+                        .score(Utf32Str::new(&text, &mut buf), &mut matcher)
+                        .is_some()
+                    {
+                        assert_eq!(mask & needed, needed, "{text:?} matched {query:?}");
+                    }
+                }
+            }
+        }
     }
 }
