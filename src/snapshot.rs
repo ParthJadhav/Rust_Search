@@ -91,7 +91,12 @@ impl SearchBuilder {
                 "remove limit before building a snapshot and pass k to top_k",
             ));
         }
-        let walk = crate::Walk::with_token(self, self.threads.unwrap_or(1), false, token.clone())?;
+        let walk = crate::Walk::with_token(
+            self,
+            self.threads.unwrap_or(1),
+            crate::search::Output::Fallible,
+            token.clone(),
+        )?;
         let roots = std::iter::once(&self.root)
             .chain(&self.extra)
             .map(|root| {
