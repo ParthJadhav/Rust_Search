@@ -1,7 +1,8 @@
 use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
-use strsim::jaro_winkler;
+
+mod similarity;
 
 #[rustversion::since(1.79)]
 #[clippy::msrv = "1.79"]
@@ -76,12 +77,16 @@ pub fn similarity_sort_paths(vector: &mut [PathBuf], input: &str) {
 }
 
 fn similarity_sort_impl<T: AsRef<Path>>(vector: &mut [T], input: &str) {
+    if vector.len() < 2 {
+        return;
+    }
     let input = input.to_lowercase();
+    let score = similarity::scorer(&input);
     // Jaro-Winkler is a nonnegative finite score. The bit ordering agrees
     // with numeric ordering, so the stable cached-key sort computes it once.
     vector.sort_by_cached_key(|path| {
         let name = file_name_from_path(path.as_ref()).to_lowercase();
-        Reverse(jaro_winkler(&name, &input).to_bits())
+        Reverse(score(&name).to_bits())
     });
 }
 
