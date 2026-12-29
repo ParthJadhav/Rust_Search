@@ -1,6 +1,6 @@
 use crate::{
-    filter::FilterType, utils::replace_tilde_with_home_dir, Search, SearchError, SearchPaths,
-    SearchResults, Walk,
+    filter::FilterType, matcher::Extensions, utils::replace_tilde_with_home_dir, Search,
+    SearchError, SearchPaths, SearchResults, Walk,
 };
 use ignore::DirEntry;
 use std::{
@@ -41,7 +41,7 @@ pub struct SearchBuilder {
     pub(crate) strict: bool,
     legacy_strict: bool,
     pub(crate) legacy_ext: Option<String>,
-    pub(crate) extensions: Vec<String>,
+    pub(crate) extensions: Extensions,
     pub(crate) includes: Vec<String>,
     pub(crate) excludes: Vec<String>,
     pub(crate) insensitive: bool,
@@ -70,7 +70,7 @@ impl Default for SearchBuilder {
             strict: false,
             legacy_strict: false,
             legacy_ext: None,
-            extensions: vec![],
+            extensions: Extensions::default(),
             includes: vec![],
             excludes: vec![],
             insensitive: false,
@@ -194,7 +194,7 @@ impl SearchBuilder {
     /// optional shorthand unless a quantifier follows it, as in `.*s`. Use
     /// [`Self::extensions`] for literal values.
     pub fn ext(mut self, ext: impl Into<String>) -> Self {
-        self.extensions.clear();
+        self.extensions = Extensions::default();
         let ext = ext.into();
         // Only strip a dot from each arm of a plain dotted list. A dot in
         // an arbitrary regex (including an escaped pipe) keeps its meaning.
@@ -223,10 +223,12 @@ impl SearchBuilder {
     /// the end of the filename. An empty list removes the filter.
     pub fn extensions(mut self, extensions: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.legacy_ext = None;
-        self.extensions = extensions
-            .into_iter()
-            .map(|s| strip_dot(s.into()))
-            .collect();
+        self.extensions = Extensions::new(
+            extensions
+                .into_iter()
+                .map(|s| strip_dot(s.into()))
+                .collect(),
+        );
         self
     }
 
