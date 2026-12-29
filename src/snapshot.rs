@@ -5,7 +5,7 @@ use nucleo_matcher::{
 };
 use std::{
     cmp::Reverse,
-    collections::BinaryHeap,
+    collections::{BinaryHeap, HashMap},
     path::{Component, Path, PathBuf},
 };
 
@@ -23,20 +23,80 @@ fn absolute(path: &Path) -> Result<PathBuf, SearchError> {
     })
 }
 
+struct Roots<'a> {
+    ordered: &'a [(&'a Path, PathBuf)],
+    by_path: HashMap<&'a Path, usize>,
+    depths: Vec<bool>,
+}
+
+impl<'a> Roots<'a> {
+    fn new(ordered: &'a [(&'a Path, PathBuf)]) -> Self {
+        Self {
+            ordered,
+            by_path: HashMap::new(),
+            depths: Vec::new(),
+        }
+    }
+
+    fn build_index(&mut self) {
+        self.by_path.reserve(self.ordered.len());
+        for (i, (_, prefix)) in self.ordered.iter().enumerate() {
+            self.by_path.entry(prefix.as_path()).or_insert(i);
+            let depth = prefix.components().count();
+            if depth >= self.depths.len() {
+                self.depths.resize(depth + 1, false);
+            }
+            self.depths[depth] = true;
+        }
+    }
+
+    fn containing<'p>(&mut self, key: &'p Path) -> Option<(&'a Path, &'p Path)> {
+        let matching = |(root, prefix): &(&'a Path, PathBuf)| {
+            let suffix = key.strip_prefix(prefix).ok()?;
+            (!suffix.components().any(|part| part == Component::ParentDir))
+                .then_some((*root, suffix))
+        };
+        if self.ordered.len() < 16 {
+            return self.ordered.iter().find_map(matching);
+        }
+        // A common parent listed first can settle every hit without hashing.
+        if let Some(found) = self.ordered.first().and_then(matching) {
+            return Some(found);
+        }
+
+        if self.by_path.is_empty() {
+            self.build_index();
+        }
+
+        // Only hash ancestors at configured depths, even for very deep files.
+        // The earliest configured root wins, not necessarily the nearest one.
+        let mut parts = key.components();
+        let mut best = self.ordered.len();
+        for depth in (0..=parts.clone().count()).rev() {
+            if self.depths.get(depth) == Some(&true) {
+                if let Some(&i) = self.by_path.get(parts.as_path()) {
+                    best = best.min(i);
+                }
+            }
+            // A root may end in .., but the suffix must never cross it.
+            if parts.next_back() == Some(Component::ParentDir) {
+                break;
+            }
+        }
+        let (root, prefix) = self.ordered.get(best)?;
+        Some((*root, key.strip_prefix(prefix).ok()?))
+    }
+}
+
 impl Candidate {
-    fn new(mut path: PathBuf, roots: &[(&Path, PathBuf)]) -> Result<Self, SearchError> {
+    fn new(mut path: PathBuf, roots: &mut Roots<'_>) -> Result<Self, SearchError> {
         // For a single root, entries already have the configured spelling.
-        let normalized = (roots.len() > 1).then(|| absolute(&path)).transpose()?;
+        let normalized = (roots.ordered.len() > 1)
+            .then(|| absolute(&path))
+            .transpose()?;
         let key = normalized.as_deref().unwrap_or(&path);
         let mut text = None;
-        for (root, prefix) in roots {
-            let Ok(suffix) = key.strip_prefix(prefix) else {
-                continue;
-            };
-            // `/a/../b` starts with `/a` lexically but is not inside it.
-            if suffix.components().any(|part| part == Component::ParentDir) {
-                continue;
-            }
+        if let Some((root, suffix)) = roots.containing(key) {
             if suffix.as_os_str().is_empty() {
                 // Explicit file root, possibly also found under a parent.
                 path = root.to_path_buf();
@@ -46,7 +106,6 @@ impl Candidate {
                     path = root.join(suffix);
                 }
             }
-            break;
         }
         let text = text.unwrap_or_else(|| {
             path.file_name()
@@ -103,8 +162,9 @@ impl SearchBuilder {
                 Ok((root.as_path(), normalized))
             })
             .collect::<Result<Vec<_>, SearchError>>()?;
+        let mut roots = Roots::new(&roots);
         let mut rows = walk
-            .map(|entry| Candidate::new(entry?.into_path(), &roots))
+            .map(|entry| Candidate::new(entry?.into_path(), &mut roots))
             .collect::<Result<Vec<_>, _>>()?;
         // Resolve the result spelling before sorting, since the row index
         // breaks score ties and also determines empty-query order.
@@ -266,5 +326,53 @@ impl<'a> Session<'a> {
             .into_iter()
             .map(|key| rows[key.4].path.as_path())
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indexed_roots_match_ordered_scan() {
+        let mut paths = [
+            "project/./src",
+            "project/src",
+            "project",
+            "project/src/lib.rs",
+            "project/src/..",
+            "project/src/../tests",
+        ];
+        for _ in 0..paths.len() {
+            let mut roots: Vec<_> = paths
+                .iter()
+                .map(|path| (Path::new(path), PathBuf::from(path)))
+                .collect();
+            roots.resize(32, (Path::new("other"), PathBuf::from("other")));
+            let mut scan = Roots::new(&roots[..paths.len()]);
+            let mut index = Roots::new(&roots);
+            assert!(index.containing(Path::new(paths[0])).is_some());
+            assert!(index.by_path.is_empty());
+            for path in [
+                "project/src/lib.rs",
+                "project/src/./nested/mod.rs",
+                "project/src/../tests/case.rs",
+                "project/src/../file.rs",
+                "project/../unrelated.rs",
+                "project-copy/src/lib.rs",
+            ] {
+                // Path equality alone would miss changes to the spelling.
+                let spelling = |(root, suffix): (&Path, &Path)| {
+                    (root.as_os_str().to_owned(), suffix.as_os_str().to_owned())
+                };
+                assert_eq!(
+                    index.containing(Path::new(path)).map(spelling),
+                    scan.containing(Path::new(path)).map(spelling),
+                    "{paths:?} with {path}"
+                );
+            }
+            assert!(!index.by_path.is_empty());
+            paths.rotate_left(1);
+        }
     }
 }
