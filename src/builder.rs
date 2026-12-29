@@ -245,9 +245,13 @@ impl SearchBuilder {
     }
 
     /// Match the whole legacy name or stem. For literal matching prefer [`Self::name_exact`].
+    /// Does not change [`Self::name_contains`], [`Self::name_exact`] or
+    /// [`Self::name_regex`], whether called before or after them.
     pub const fn strict(mut self) -> Self {
         self.legacy_strict = true;
-        self.strict = true;
+        if !matches!(self.name, Some(Name::Literal(_))) {
+            self.strict = true;
+        }
         self
     }
 
